@@ -1,0 +1,136 @@
+{
+  "entities": {
+    "DropSession": {
+      "title": "DropSession",
+      "description": "An owner-scoped QR-generated HTTPS submission session for transferring a completed SOCA store audit from phone to laptop.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the auditor who owns this submission session."
+        },
+        "code": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 8,
+          "pattern": "^[A-HJ-NP-Z2-9]{8}$",
+          "description": "8-character unambiguous uppercase pair/QR code matching the document ID."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "uploading", "submitted", "received"],
+          "description": "Lifecycle state of the one-shot audit submission."
+        },
+        "branchName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Branch or store name summary."
+        },
+        "branchCode": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Branch code identifier."
+        },
+        "auditDate": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Audit date string (YYYY-MM-DD)."
+        },
+        "scorePercent": {
+          "type": "number",
+          "description": "Computed weighted compliance score percentage (0 to 100)."
+        },
+        "checkedItems": {
+          "type": "number",
+          "description": "Number of checked items in the audit."
+        },
+        "totalItems": {
+          "type": "number",
+          "description": "Total number of applicable items in the audit."
+        },
+        "photoCount": {
+          "type": "number",
+          "description": "Number of compressed evidence photos attached to this submission."
+        },
+        "auditData": {
+          "type": "object",
+          "description": "Native Firestore map representing the full AuditRecord payload."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the QR drop session was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest state transition."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "code",
+        "status",
+        "branchName",
+        "branchCode",
+        "auditDate",
+        "scorePercent",
+        "checkedItems",
+        "totalItems",
+        "photoCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DropPhoto": {
+      "title": "DropPhoto",
+      "description": "A single compressed evidence photo uploaded as part of a QR drop session.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the photo owner."
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 8,
+          "pattern": "^[A-HJ-NP-Z2-9]{8}$",
+          "description": "Parent dropSession code."
+        },
+        "photoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique evidence photo ID matching the document ID."
+        },
+        "dataUrl": {
+          "type": "string",
+          "minLength": 30,
+          "maxLength": 900000,
+          "pattern": "^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$",
+          "description": "Compressed base64 image data URL under Firestore document limits."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the photo was uploaded."
+        }
+      },
+      "required": ["ownerUid", "sessionId", "photoId", "dataUrl", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/dropSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/DropSession" },
+      "description": "Owner-scoped QR drop sessions for one-shot phone-to-laptop audit submissions."
+    },
+    "/users/{userId}/dropSessions/{sessionId}/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/DropPhoto" },
+      "description": "Compressed evidence photos belonging to a specific QR drop session."
+    }
+  }
+}

@@ -356,6 +356,11 @@ export const ActiveAuditView: React.FC<ActiveAuditViewProps> = ({
               {audit.branchName.trim()
                 ? `${audit.auditDate}${audit.auditorName.trim() ? ` · ${audit.auditorName.trim()}` : ''}`
                 : `Tap to set branch & auditor · ${audit.auditDate}`}
+              {audit.submittedAt && (
+                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                  {' '}· Submitted
+                </span>
+              )}
             </p>
           </button>
 
@@ -419,6 +424,11 @@ export const ActiveAuditView: React.FC<ActiveAuditViewProps> = ({
               <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
                 {audit.auditDate} · Auditor: {audit.auditorName || 'Unassigned'} · Manager:{' '}
                 {audit.storeManager || 'Unassigned'}
+                {audit.submittedAt && (
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                    {' '}· Submitted
+                  </span>
+                )}
               </p>
             </button>
 

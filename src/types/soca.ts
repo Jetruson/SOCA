@@ -81,6 +81,8 @@ export interface AuditRecord {
   capOverrides: Record<string, CapOverride>; // keyed by itemId
   customCommendations?: string[]; // Undefined = auto-populated from audit results
   customFindings?: string[]; // Undefined = auto-populated from NC/PC findings
+  submittedAt?: string; // ISO timestamp when submitted from phone to laptop
+  submittedCode?: string; // 8-char QR drop code used for the latest submission
   isSample?: boolean;
 }
 

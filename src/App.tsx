@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   ClipboardCheck,
@@ -8,16 +8,15 @@ import {
   Moon,
   QrCode,
   Settings,
-  Smartphone,
   Sun,
   X,
 } from 'lucide-react';
 import { ActiveAuditView } from './components/ActiveAuditView';
+import { AuditSubmitModal } from './components/AuditSubmitModal';
 import { DashboardView } from './components/DashboardView';
-import { DeviceSyncModal } from './components/DeviceSyncModal';
 import { SettingsView } from './components/SettingsView';
 import { TemplateManagerView } from './components/TemplateManagerView';
-import { useDeviceSync } from './hooks/useDeviceSync';
+import { useAuditSubmit } from './hooks/useAuditSubmit';
 import {
   buildSampleCompletedAudit,
   createBlankAudit,
@@ -112,9 +111,8 @@ export default function App() {
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [isLoadingSample, setIsLoadingSample] = useState(false);
   const [isTransferringFile, setIsTransferringFile] = useState(false);
-  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [submitModalOpen, setSubmitModalOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
-  const lastRemoteAuditStampRef = useRef<string>('');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
       const saved = window.localStorage.getItem('soca_theme_v1');
@@ -205,58 +203,49 @@ export default function App() {
     [activeAudit]
   );
 
-  // Live Phone-to-Laptop Sync callbacks (echo-free)
-  const handleReceiveRemoteAudit = useCallback((remoteAudit: AuditRecord) => {
-    lastRemoteAuditStampRef.current = `${remoteAudit.id}::${remoteAudit.updatedAt}`;
-    setAudits((prev) => {
-      const exists = prev.some((a) => a.id === remoteAudit.id);
-      if (exists) {
-        return prev.map((a) => (a.id === remoteAudit.id ? remoteAudit : a));
+  // Phone-to-Laptop QR HTTPS Submit & Receive callbacks
+  const handleAuditReceivedFromPhone = useCallback(
+    (receivedAudit: AuditRecord, photos: Record<string, string>) => {
+      if (Object.keys(photos).length > 0) {
+        setPhotoUrls((prev) => ({ ...prev, ...photos }));
       }
-      return [remoteAudit, ...prev];
-    });
-    setActiveAuditId(remoteAudit.id);
-  }, []);
+      setAudits((prev) => {
+        const exists = prev.some((a) => a.id === receivedAudit.id);
+        if (exists) {
+          return prev.map((a) => (a.id === receivedAudit.id ? receivedAudit : a));
+        }
+        return [receivedAudit, ...prev];
+      });
+      setActiveAuditId(receivedAudit.id);
+    },
+    []
+  );
 
-  const handleReceiveRemotePhoto = useCallback((photoId: string, dataUrl: string) => {
-    setPhotoUrls((prev) => {
-      if (prev[photoId] === dataUrl) return prev;
-      return { ...prev, [photoId]: dataUrl };
-    });
-  }, []);
+  const handleAuditMarkedSubmitted = useCallback(
+    (auditId: string, code: string, submittedAt: string) => {
+      setAudits((prev) =>
+        prev.map((a) =>
+          a.id === auditId
+            ? { ...a, submittedAt, submittedCode: code }
+            : a
+        )
+      );
+    },
+    []
+  );
 
-  const handleRemotePhotoDeleted = useCallback((photoId: string) => {
-    setPhotoUrls((prev) => {
-      if (!(photoId in prev)) return prev;
-      const copy = { ...prev };
-      delete copy[photoId];
-      return copy;
-    });
-  }, []);
-
-  const deviceSync = useDeviceSync({
-    activeAudit,
-    photoUrls,
-    onReceiveRemoteAudit: handleReceiveRemoteAudit,
-    onReceiveRemotePhoto: handleReceiveRemotePhoto,
-    onRemotePhotoDeleted: handleRemotePhotoDeleted,
+  const auditSubmit = useAuditSubmit({
+    onAuditReceived: handleAuditReceivedFromPhone,
+    onAuditMarkedSubmitted: handleAuditMarkedSubmitted,
     onToast: showToast,
   });
 
-  // If the user arrived via scanning a laptop QR code (?pair=XXXX-XXXX), open the sync sheet ready to connect
+  // If the user arrived via scanning a laptop QR code (?submit=XXXX-XXXX), open the transfer sheet ready to submit
   useEffect(() => {
-    if (deviceSync.incomingPairCode) {
-      setSyncModalOpen(true);
+    if (auditSubmit.incomingSubmitCode) {
+      setSubmitModalOpen(true);
     }
-  }, [deviceSync.incomingPairCode]);
-
-  // Stream local audit edits automatically to the paired device while avoiding remote echo loops
-  useEffect(() => {
-    if (!deviceSync.isPairedSession || !activeAudit) return;
-    const stamp = `${activeAudit.id}::${activeAudit.updatedAt}`;
-    if (stamp === lastRemoteAuditStampRef.current) return;
-    deviceSync.pushAuditUpdate(activeAudit);
-  }, [activeAudit, deviceSync.isPairedSession, deviceSync.pushAuditUpdate]);
+  }, [auditSubmit.incomingSubmitCode]);
 
   const handleExportTransferFile = useCallback(
     async (preferNativeShare: boolean) => {
@@ -307,7 +296,7 @@ export default function App() {
           return [importedAudit, ...prev];
         });
         setActiveAuditId(importedAudit.id);
-        setSyncModalOpen(false);
+        setSubmitModalOpen(false);
         setActiveView('dashboard');
         const photoNote =
           photoCount > 0
@@ -578,13 +567,6 @@ export default function App() {
         photos: [...prev.photos, ...addedMetas.map((x) => x.meta)],
       }));
 
-      // Automatically transfer compressed photos to paired device if Live Sync is active
-      if (deviceSync.isPairedSession) {
-        addedMetas.forEach(({ meta, dataUrl }) => {
-          deviceSync.syncUploadedPhoto(meta.id, dataUrl);
-        });
-      }
-
       if (oneDriveSession) {
         for (const entry of addedMetas) {
           void uploadSinglePhotoToOneDrive(
@@ -597,17 +579,13 @@ export default function App() {
         }
       } else {
         showToast(
-          deviceSync.isPairedSession
-            ? `${addedMetas.length} photo${addedMetas.length === 1 ? '' : 's'} saved & sending to paired device.`
-            : `${addedMetas.length} evidence photo${addedMetas.length === 1 ? '' : 's'} saved locally.`,
+          `${addedMetas.length} evidence photo${addedMetas.length === 1 ? '' : 's'} saved locally.`,
           'success'
         );
       }
     },
     [
       activeAudit,
-      deviceSync.isPairedSession,
-      deviceSync.syncUploadedPhoto,
       handleUpdateItemResponse,
       oneDriveSession,
       showToast,
@@ -627,11 +605,8 @@ export default function App() {
         delete copy[photoId];
         return copy;
       });
-      if (deviceSync.isPairedSession) {
-        void deviceSync.syncDeletedPhoto(photoId);
-      }
     },
-    [deviceSync.isPairedSession, deviceSync.syncDeletedPhoto, handleUpdateItemResponse]
+    [handleUpdateItemResponse]
   );
 
   const handleRetryPhotoSync = useCallback(
@@ -714,6 +689,8 @@ export default function App() {
         branchName: `${src.branchName || 'Branch'} (Copy)`,
         status: 'in_progress',
         isSample: false,
+        submittedAt: undefined,
+        submittedCode: undefined,
         createdAt: now,
         updatedAt: now,
         responses: JSON.parse(JSON.stringify(src.responses)),
@@ -912,43 +889,39 @@ export default function App() {
           })}
         </nav>
 
-        {/* Live Phone-to-Laptop Sync Trigger */}
+        {/* Phone-to-Laptop QR Submit / Receive Trigger */}
         <div className="px-3.5 pb-3">
           <button
             type="button"
-            onClick={() => setSyncModalOpen(true)}
+            onClick={() => setSubmitModalOpen(true)}
             className={`flex w-full min-h-[46px] items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-              deviceSync.status === 'connected'
+              auditSubmit.receiveStatus === 'received'
                 ? 'border-emerald-300/90 bg-emerald-50/75 text-emerald-900 hover:bg-emerald-100/80 dark:border-emerald-800/70 dark:bg-emerald-950/35 dark:text-emerald-200 dark:hover:bg-emerald-950/60'
-                : deviceSync.status === 'waiting' || deviceSync.status === 'reconnecting'
-                ? 'border-amber-300/90 bg-amber-50/75 text-amber-900 hover:bg-amber-100/80 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200 dark:hover:bg-amber-950/60'
+                : auditSubmit.receiveStatus === 'waiting' || auditSubmit.receiveStatus === 'receiving'
+                ? 'border-sky-300/90 bg-sky-50/75 text-[#0F2942] hover:bg-sky-100/80 dark:border-sky-800/70 dark:bg-sky-950/35 dark:text-sky-200 dark:hover:bg-sky-950/60'
                 : 'border-slate-200/90 bg-[#F3F5F8] text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-200 dark:hover:bg-slate-800'
             }`}
           >
             <span className="flex items-center gap-2 min-w-0">
-              {deviceSync.status === 'connected' ? (
-                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-              ) : deviceSync.status === 'waiting' || deviceSync.status === 'reconnecting' ? (
-                <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+              {auditSubmit.receiveStatus === 'receiving' ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#0F2942] dark:text-sky-400" />
               ) : (
-                <Smartphone className="h-4 w-4 shrink-0 text-[#0F2942] dark:text-sky-400" />
+                <QrCode className="h-4 w-4 shrink-0 text-[#0F2942] dark:text-sky-400" />
               )}
               <span className="truncate">
-                {deviceSync.status === 'connected'
-                  ? 'Phone Paired · Live'
-                  : deviceSync.status === 'waiting'
-                  ? 'Waiting for Phone'
-                  : deviceSync.status === 'reconnecting'
-                  ? 'Reconnecting…'
-                  : 'Pair Phone (Live)'}
+                {auditSubmit.receiveStatus === 'received'
+                  ? 'Audit Received'
+                  : auditSubmit.receiveStatus === 'receiving'
+                  ? 'Receiving Audit…'
+                  : auditSubmit.receiveStatus === 'waiting'
+                  ? 'Receive QR Active'
+                  : 'Receive / Submit (QR)'}
               </span>
             </span>
-            {deviceSync.formattedCode ? (
+            {auditSubmit.formattedReceiveCode && auditSubmit.receiveStatus === 'waiting' && (
               <span className="font-mono text-[11px] opacity-80 tabular-nums shrink-0">
-                {deviceSync.formattedCode.slice(0, 4)}
+                {auditSubmit.formattedReceiveCode.slice(0, 4)}
               </span>
-            ) : (
-              <QrCode className="h-3.5 w-3.5 opacity-70 shrink-0" />
             )}
           </button>
         </div>
@@ -1015,31 +988,26 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setSyncModalOpen(true)}
-              aria-label="Phone-to-Laptop Live Sync"
-              title="Phone-to-Laptop Live Sync"
+              onClick={() => setSubmitModalOpen(true)}
+              aria-label="Submit Audit to Laptop"
+              title="Submit Audit to Laptop"
               className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 lg:hidden ${
-                deviceSync.status === 'connected'
+                activeAudit.submittedAt
                   ? 'border-emerald-300/90 bg-emerald-50/80 text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-200'
-                  : deviceSync.status === 'waiting' || deviceSync.status === 'reconnecting'
-                  ? 'border-amber-300/90 bg-amber-50/80 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200'
                   : 'border-slate-200/90 bg-[#F3F5F8] text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700'
               }`}
             >
-              {deviceSync.status === 'connected' ? (
+              {auditSubmit.isSubmitting ? (
                 <>
-                  <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
-                  <span>Live</span>
-                </>
-              ) : deviceSync.status === 'reconnecting' ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600 dark:text-amber-400 shrink-0" />
-                  <span>Sync</span>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F2942] dark:text-sky-400 shrink-0" />
+                  <span>Sending</span>
                 </>
               ) : (
                 <>
                   <QrCode className="h-4 w-4 text-[#0F2942] dark:text-sky-400 shrink-0" />
-                  <span className="hidden sm:inline">Pair</span>
+                  <span className="hidden sm:inline">
+                    {activeAudit.submittedAt ? 'Submitted' : 'Submit'}
+                  </span>
                 </>
               )}
             </button>
@@ -1182,32 +1150,43 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Phone-to-Laptop Live Sync Modal / Mobile Bottom Sheet */}
-      <DeviceSyncModal
-        isOpen={syncModalOpen}
-        onClose={() => setSyncModalOpen(false)}
-        status={deviceSync.status}
-        role={deviceSync.role}
-        code={deviceSync.code}
-        formattedCode={deviceSync.formattedCode}
-        peers={deviceSync.peers}
-        otherPeersCount={deviceSync.otherPeersCount}
-        lastSyncedAt={deviceSync.lastSyncedAt}
-        pendingPhotosCount={deviceSync.pendingPhotosCount}
-        downloadingPhotosCount={deviceSync.downloadingPhotosCount}
-        error={deviceSync.error}
-        suggestOfflineFallback={deviceSync.suggestOfflineFallback}
-        incomingPairCode={deviceSync.incomingPairCode}
+      {/* Phone-to-Laptop QR Submit & Receive Modal / Mobile Bottom Sheet */}
+      <AuditSubmitModal
+        isOpen={submitModalOpen}
+        onClose={() => setSubmitModalOpen(false)}
+        user={auditSubmit.user}
+        authReady={auditSubmit.authReady}
+        isSigningIn={auditSubmit.isSigningIn}
+        onSignIn={auditSubmit.signInWithGoogle}
+        onSignOut={auditSubmit.signOutUser}
+        receiveCode={auditSubmit.receiveCode}
+        formattedReceiveCode={auditSubmit.formattedReceiveCode}
+        receiveStatus={auditSubmit.receiveStatus}
+        lastReceived={auditSubmit.lastReceived}
+        recentSubmissions={auditSubmit.recentSubmissions}
+        importingCode={auditSubmit.importingCode}
+        onCreateReceiveQr={auditSubmit.createReceiveQrSession}
+        onClearReceiveSession={auditSubmit.clearReceiveSession}
+        onImportCloudSubmission={auditSubmit.importCloudSubmission}
+        onDeleteCloudSubmission={auditSubmit.deleteCloudSubmission}
+        onOpenAuditSummary={() => setActiveView('dashboard')}
+        isSubmitting={auditSubmit.isSubmitting}
+        submitProgress={auditSubmit.submitProgress}
+        lastSubmittedCode={auditSubmit.lastSubmittedCode}
+        incomingSubmitCode={auditSubmit.incomingSubmitCode}
+        onDismissIncomingSubmitCode={auditSubmit.dismissIncomingSubmitCode}
+        onSubmitAuditToCode={(rawCode) =>
+          auditSubmit.submitAuditToCode(rawCode, activeAudit, scoreSummary, photoUrls)
+        }
         activeBranchLabel={activeAudit.branchName.trim() || 'Current Store Inspection'}
         activeAuditSummaryLine={`${scoreSummary.checkedItems}/${scoreSummary.totalItems} items · ${scoreSummary.totalWeightedScore.toFixed(1)}%`}
+        activePhotoCount={scoreSummary.totalPhotos}
+        activeSubmittedAt={activeAudit.submittedAt}
         isTransferringFile={isTransferringFile}
-        onDismissIncomingPairCode={deviceSync.dismissIncomingPairCode}
-        onClearError={deviceSync.clearError}
-        onStartHostSession={deviceSync.startHostSession}
-        onJoinSession={deviceSync.joinSession}
-        onEndSession={deviceSync.endSession}
         onExportTransferFile={handleExportTransferFile}
         onImportTransferFile={handleImportTransferFile}
+        error={auditSubmit.error}
+        onClearError={auditSubmit.clearError}
       />
 
       {/* Non-blocking Toast Banner */}
