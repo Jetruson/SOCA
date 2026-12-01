@@ -1,0 +1,6 @@
+{
+  "name": "SOCA — Store Operations Compliance Audit",
+  "description": "Mobile-first retail branch compliance audit platform with weighted scoring, camera photo evidence, Microsoft OneDrive archival, and automated executive PowerPoint reporting.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
