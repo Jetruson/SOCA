@@ -50,6 +50,10 @@ import {
   saveOneDriveSession,
   uploadPhotoToOneDrive,
 } from './utils/oneDrive';
+import {
+  exportOrShareAuditPackage,
+  parseAndImportAuditPackage,
+} from './utils/auditTransfer';
 import { generateAuditExcel } from './utils/excelExport';
 import { generateExecutivePptx } from './utils/pptxExport';
 import { calculateAuditScore } from './utils/scoring';
@@ -107,6 +111,7 @@ export default function App() {
   const [isExportingPptx, setIsExportingPptx] = useState(false);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
   const [isLoadingSample, setIsLoadingSample] = useState(false);
+  const [isTransferringFile, setIsTransferringFile] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const lastRemoteAuditStampRef = useRef<string>('');
@@ -252,6 +257,77 @@ export default function App() {
     if (stamp === lastRemoteAuditStampRef.current) return;
     deviceSync.pushAuditUpdate(activeAudit);
   }, [activeAudit, deviceSync.isPairedSession, deviceSync.pushAuditUpdate]);
+
+  const handleExportTransferFile = useCallback(
+    async (preferNativeShare: boolean) => {
+      setIsTransferringFile(true);
+      try {
+        const result = await exportOrShareAuditPackage(
+          activeAudit,
+          photoUrls,
+          preferNativeShare
+        );
+        if (result.method === 'cancelled') return;
+        const photoNote =
+          result.photoCount > 0
+            ? ` with ${result.photoCount} compressed photo${result.photoCount === 1 ? '' : 's'}`
+            : '';
+        showToast(
+          result.method === 'shared'
+            ? `Shared ${result.fileName}${photoNote}.`
+            : `Downloaded ${result.fileName}${photoNote}.`,
+          'success'
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Could not create transfer file.',
+          'error'
+        );
+      } finally {
+        setIsTransferringFile(false);
+      }
+    },
+    [activeAudit, photoUrls, showToast]
+  );
+
+  const handleImportTransferFile = useCallback(
+    async (file: File) => {
+      setIsTransferringFile(true);
+      try {
+        const { audit: importedAudit, photos, photoCount } =
+          await parseAndImportAuditPackage(file);
+        if (Object.keys(photos).length > 0) {
+          setPhotoUrls((prev) => ({ ...prev, ...photos }));
+        }
+        setAudits((prev) => {
+          const exists = prev.some((a) => a.id === importedAudit.id);
+          if (exists) {
+            return prev.map((a) => (a.id === importedAudit.id ? importedAudit : a));
+          }
+          return [importedAudit, ...prev];
+        });
+        setActiveAuditId(importedAudit.id);
+        setSyncModalOpen(false);
+        setActiveView('dashboard');
+        const photoNote =
+          photoCount > 0
+            ? ` and ${photoCount} evidence photo${photoCount === 1 ? '' : 's'}`
+            : '';
+        showToast(
+          `Imported ${importedAudit.branchName.trim() || 'audit'}${photoNote}. Ready for review & export.`,
+          'success'
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Could not import transfer file.',
+          'error'
+        );
+      } finally {
+        setIsTransferringFile(false);
+      }
+    },
+    [showToast]
+  );
 
   // Mutate active audit cleanly
   const updateActiveAudit = useCallback(
@@ -1120,12 +1196,18 @@ export default function App() {
         pendingPhotosCount={deviceSync.pendingPhotosCount}
         downloadingPhotosCount={deviceSync.downloadingPhotosCount}
         error={deviceSync.error}
+        suggestOfflineFallback={deviceSync.suggestOfflineFallback}
         incomingPairCode={deviceSync.incomingPairCode}
+        activeBranchLabel={activeAudit.branchName.trim() || 'Current Store Inspection'}
+        activeAuditSummaryLine={`${scoreSummary.checkedItems}/${scoreSummary.totalItems} items · ${scoreSummary.totalWeightedScore.toFixed(1)}%`}
+        isTransferringFile={isTransferringFile}
         onDismissIncomingPairCode={deviceSync.dismissIncomingPairCode}
         onClearError={deviceSync.clearError}
         onStartHostSession={deviceSync.startHostSession}
         onJoinSession={deviceSync.joinSession}
         onEndSession={deviceSync.endSession}
+        onExportTransferFile={handleExportTransferFile}
+        onImportTransferFile={handleImportTransferFile}
       />
 
       {/* Non-blocking Toast Banner */}

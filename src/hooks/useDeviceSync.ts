@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import Peer, { DataConnection } from 'peerjs';
 import { AuditRecord } from '../types/soca';
+import {
+  isValidAuditRecordShape,
+  isValidImageDataUrl,
+} from '../utils/auditTransfer';
 import {
   deletePhotoDataUrl,
   getPhotoDataUrl,
@@ -32,14 +37,53 @@ interface UseDeviceSyncOptions {
   onToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
+// Unambiguous uppercase alphanumeric charset (32 chars -> 8 chars = 40 bits entropy)
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CODE_LENGTH = 8;
+const PEER_PREFIX = 'soca-v1-';
+const CHUNK_SIZE = 16 * 1024; // 16 KB safe WebRTC SCTP chunk size for Safari & Chrome
+const MAX_CHUNKS_PER_MESSAGE = 256; // ~4 MB ceiling per framed message
+const MAX_BUFFERED_AMOUNT = 64 * 1024; // Pause chunk loop when SCTP buffer > 64 KB
+const PHOTO_ID_REGEX = /^[a-zA-Z0-9_-]{1,80}$/;
+
+const ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+];
+
+type WireFrame =
+  | { t: 'm'; id: string; total: number }
+  | { t: 'c'; id: string; idx: number; d: string }
+  | { t: 'ping'; ts: number }
+  | { t: 'pong'; ts: number };
+
+interface IncomingAssembly {
+  total: number;
+  received: number;
+  parts: string[];
+  startedAt: number;
+}
+
 function createClientId(): string {
-  const bytes = new Uint8Array(8);
+  const bytes = new Uint8Array(6);
   window.crypto.getRandomValues(bytes);
   return `dev_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
+function generatePairCode(): string {
+  const bytes = new Uint8Array(CODE_LENGTH);
+  window.crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < CODE_LENGTH; i += 1) {
+    out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return out;
+}
+
 export function normalizePairCodeInput(raw: string): string {
-  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, CODE_LENGTH);
 }
 
 export function formatPairCodeDisplay(raw: string): string {
@@ -67,7 +111,9 @@ function collectAuditPhotoIds(audit: AuditRecord): string[] {
   const ids: string[] = [];
   for (const resp of Object.values(audit.responses)) {
     for (const p of resp.photos) {
-      ids.push(p.id);
+      if (PHOTO_ID_REGEX.test(p.id)) {
+        ids.push(p.id);
+      }
     }
   }
   return ids;
@@ -90,27 +136,25 @@ export function useDeviceSync({
   const [pendingPhotosCount, setPendingPhotosCount] = useState<number>(0);
   const [downloadingPhotosCount, setDownloadingPhotosCount] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
+  const [suggestOfflineFallback, setSuggestOfflineFallback] = useState<boolean>(false);
   const [incomingPairCode, setIncomingPairCode] = useState<string | null>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
       const raw = params.get('pair');
       if (!raw) return null;
       const clean = normalizePairCodeInput(raw);
-      return clean.length === 8 ? clean : null;
+      return clean.length === CODE_LENGTH ? clean : null;
     } catch {
       return null;
     }
   });
 
-  // Persistent refs for WebSocket, session credentials (kept strictly in JS memory), and queues
   const clientIdRef = useRef<string>(createClientId());
-  const wsRef = useRef<WebSocket | null>(null);
-  const sessionRef = useRef<{
-    code: string;
-    token: string;
-    role: SyncDeviceRole;
-    isJoining: boolean;
-  } | null>(null);
+  const peerRef = useRef<Peer | null>(null);
+  const connRef = useRef<DataConnection | null>(null);
+  const sessionRef = useRef<{ code: string; role: SyncDeviceRole } | null>(null);
+  const intentionalCloseRef = useRef<boolean>(false);
+
   const activeAuditRef = useRef<AuditRecord>(activeAudit);
   const photoUrlsRef = useRef<Record<string, string>>(photoUrls);
   const onReceiveRemoteAuditRef = useRef(onReceiveRemoteAudit);
@@ -120,18 +164,18 @@ export function useDeviceSync({
 
   const pendingAuditRef = useRef<AuditRecord | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
+  const connectTimeoutRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
-  const intentionalCloseRef = useRef<boolean>(false);
 
-  // Track photos uploaded to server or currently downloading to avoid duplicate transfers
-  const serverPhotoIdsRef = useRef<Set<string>>(new Set());
+  // Serialized send promise chain so chunked frames never interleave or exceed SCTP buffer
+  const sendChainRef = useRef<Promise<void>>(Promise.resolve());
+  const incomingFramesRef = useRef<Map<string, IncomingAssembly>>(new Map());
+  const peerPhotoIdsRef = useRef<Set<string>>(new Set());
   const photoUploadQueueRef = useRef<Map<string, string>>(new Map());
-  const uploadingPhotoIdsRef = useRef<Set<string>>(new Set());
-  const downloadingPhotoIdsRef = useRef<Set<string>>(new Set());
+  const sendingPhotoCountRef = useRef<number>(0);
 
-  // Keep refs updated
   activeAuditRef.current = activeAudit;
   photoUrlsRef.current = photoUrls;
   onReceiveRemoteAuditRef.current = onReceiveRemoteAudit;
@@ -139,7 +183,7 @@ export function useDeviceSync({
   onRemotePhotoDeletedRef.current = onRemotePhotoDeleted;
   onToastRef.current = onToast;
 
-  // Strip ?pair= from URL once read so refreshes don't repeatedly re-trigger it
+  // Strip ?pair= from address bar once read
   useEffect(() => {
     if (!incomingPairCode) return;
     try {
@@ -149,7 +193,7 @@ export function useDeviceSync({
         window.history.replaceState({}, '', url.toString());
       }
     } catch {
-      // ignore history errors
+      // ignore history API errors
     }
   }, [incomingPairCode]);
 
@@ -158,516 +202,629 @@ export function useDeviceSync({
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    if (reconnectTimerRef.current !== null) {
-      window.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
     if (pingTimerRef.current !== null) {
       window.clearInterval(pingTimerRef.current);
       pingTimerRef.current = null;
     }
+    if (connectTimeoutRef.current !== null) {
+      window.clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
   }, []);
 
-  const uploadSinglePhotoToSession = useCallback(async (photoId: string, dataUrl: string) => {
-    const sess = sessionRef.current;
-    if (!sess) return;
-    if (uploadingPhotoIdsRef.current.has(photoId) || serverPhotoIdsRef.current.has(photoId)) {
-      return;
+  const destroyPeerObjects = useCallback(() => {
+    if (connRef.current) {
+      try {
+        connRef.current.close();
+      } catch {
+        // ignore
+      }
+      connRef.current = null;
     }
+    if (peerRef.current) {
+      try {
+        peerRef.current.destroy();
+      } catch {
+        // ignore
+      }
+      peerRef.current = null;
+    }
+    incomingFramesRef.current.clear();
+  }, []);
 
-    uploadingPhotoIdsRef.current.add(photoId);
-    setPendingPhotosCount(uploadingPhotoIdsRef.current.size + photoUploadQueueRef.current.size);
+  // Safely send any JSON payload using 16KB framed chunks + SCTP buffer backpressure
+  const enqueueFramedMessage = useCallback((payload: Record<string, unknown>) => {
+    sendChainRef.current = sendChainRef.current
+      .then(async () => {
+        const conn = connRef.current;
+        if (!conn || !conn.open) return;
 
-    try {
-      const res = await fetch(
-        `/api/sync/sessions/${encodeURIComponent(sess.code)}/photos/${encodeURIComponent(photoId)}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${sess.token}`,
-          },
-          body: JSON.stringify({
-            dataUrl,
-            clientId: clientIdRef.current,
-          }),
+        const encoded = JSON.stringify(payload);
+        const total = Math.max(1, Math.ceil(encoded.length / CHUNK_SIZE));
+        const msgId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
+        const header: WireFrame = { t: 'm', id: msgId, total };
+        conn.send(header);
+
+        for (let idx = 0; idx < total; idx += 1) {
+          if (!conn.open) return;
+          const dc = (conn as unknown as { dataChannel?: RTCDataChannel }).dataChannel;
+          let waits = 0;
+          while (dc && dc.bufferedAmount > MAX_BUFFERED_AMOUNT && waits < 200) {
+            await new Promise((r) => window.setTimeout(r, 15));
+            waits += 1;
+            if (!conn.open) return;
+          }
+          const slice = encoded.slice(idx * CHUNK_SIZE, (idx + 1) * CHUNK_SIZE);
+          const chunkFrame: WireFrame = { t: 'c', id: msgId, idx, d: slice };
+          conn.send(chunkFrame);
         }
-      );
+      })
+      .catch(() => {
+        // Ignore transient write errors; reconnect loop handles recovery
+      });
+    return sendChainRef.current;
+  }, []);
 
-      if (!res.ok) {
-        if (res.status >= 500 || res.status === 429) {
-          // Queue for retry on reconnect
-          photoUploadQueueRef.current.set(photoId, dataUrl);
+  const sendAuditNow = useCallback(
+    (audit: AuditRecord) => {
+      const conn = connRef.current;
+      if (!conn || !conn.open) {
+        pendingAuditRef.current = audit;
+        return;
+      }
+      pendingAuditRef.current = null;
+      void enqueueFramedMessage({
+        type: 'audit:update',
+        audit,
+        syncedAt: new Date().toISOString(),
+      }).then(() => {
+        setLastSyncedAt(new Date().toISOString());
+      });
+    },
+    [enqueueFramedMessage]
+  );
+
+  const sendPhotoOverChannel = useCallback(
+    async (photoId: string, dataUrl: string) => {
+      if (!PHOTO_ID_REGEX.test(photoId) || !isValidImageDataUrl(dataUrl)) return;
+      if (peerPhotoIdsRef.current.has(photoId)) return;
+
+      const conn = connRef.current;
+      if (!conn || !conn.open) {
+        photoUploadQueueRef.current.set(photoId, dataUrl);
+        setPendingPhotosCount(sendingPhotoCountRef.current + photoUploadQueueRef.current.size);
+        return;
+      }
+
+      photoUploadQueueRef.current.delete(photoId);
+      sendingPhotoCountRef.current += 1;
+      setPendingPhotosCount(sendingPhotoCountRef.current + photoUploadQueueRef.current.size);
+
+      try {
+        await enqueueFramedMessage({
+          type: 'photo:blob',
+          photoId,
+          dataUrl,
+        });
+        peerPhotoIdsRef.current.add(photoId);
+        setLastSyncedAt(new Date().toISOString());
+      } catch {
+        photoUploadQueueRef.current.set(photoId, dataUrl);
+      } finally {
+        sendingPhotoCountRef.current = Math.max(0, sendingPhotoCountRef.current - 1);
+        setPendingPhotosCount(sendingPhotoCountRef.current + photoUploadQueueRef.current.size);
+      }
+    },
+    [enqueueFramedMessage]
+  );
+
+  const syncLocalAuditPhotos = useCallback(
+    async (audit: AuditRecord) => {
+      const ids = collectAuditPhotoIds(audit);
+      for (const photoId of ids) {
+        if (!connRef.current?.open) break;
+        if (peerPhotoIdsRef.current.has(photoId)) continue;
+        const dataUrl =
+          photoUrlsRef.current[photoId] ?? (await getPhotoDataUrl(photoId).catch(() => null));
+        if (dataUrl) {
+          await sendPhotoOverChannel(photoId, dataUrl);
+        }
+      }
+    },
+    [sendPhotoOverChannel]
+  );
+
+  const flushPhotoQueue = useCallback(async () => {
+    const queued = Array.from(photoUploadQueueRef.current.entries());
+    for (const [photoId, dataUrl] of queued) {
+      if (!connRef.current?.open) break;
+      await sendPhotoOverChannel(photoId, dataUrl);
+    }
+  }, [sendPhotoOverChannel]);
+
+  const handleDecodedMessage = useCallback(
+    async (msg: Record<string, unknown>) => {
+      const sess = sessionRef.current;
+      if (!sess) return;
+
+      if (msg.type === 'hello') {
+        const remoteRole: SyncDeviceRole = msg.role === 'phone' ? 'phone' : 'laptop';
+        const remoteClientId =
+          typeof msg.clientId === 'string' && msg.clientId.length > 0
+            ? msg.clientId
+            : 'remote_peer';
+        const remotePhotoIds = Array.isArray(msg.photoIds)
+          ? (msg.photoIds as string[]).filter((id) => typeof id === 'string')
+          : [];
+        remotePhotoIds.forEach((id) => peerPhotoIdsRef.current.add(id));
+
+        const remoteHasData = Boolean(msg.hasAudit);
+
+        setPeers([
+          {
+            clientId: clientIdRef.current,
+            role: sess.role,
+            connectedAt: new Date().toISOString(),
+          },
+          {
+            clientId: remoteClientId,
+            role: remoteRole,
+            connectedAt: new Date().toISOString(),
+          },
+        ]);
+        setStatus('connected');
+        setError(null);
+        setSuggestOfflineFallback(false);
+
+        const localAudit = activeAuditRef.current;
+        const localHasData = auditHasMeaningfulData(localAudit);
+
+        if (pendingAuditRef.current) {
+          sendAuditNow(pendingAuditRef.current);
+          void flushPhotoQueue();
+          void syncLocalAuditPhotos(pendingAuditRef.current);
+        } else if (sess.role === 'phone' && (localHasData || !remoteHasData)) {
+          // Phone pushes its active inspection straight to laptop
+          sendAuditNow(localAudit);
+          void syncLocalAuditPhotos(localAudit);
+        } else if (sess.role === 'laptop' && localHasData && !remoteHasData) {
+          // Phone joined blank while laptop already set up branch info -> send laptop's branch setup to phone
+          sendAuditNow(localAudit);
+          void syncLocalAuditPhotos(localAudit);
         }
         return;
       }
 
-      serverPhotoIdsRef.current.add(photoId);
-      photoUploadQueueRef.current.delete(photoId);
-      setLastSyncedAt(new Date().toISOString());
-    } catch {
-      // Offline — keep in queue until reconnect
-      photoUploadQueueRef.current.set(photoId, dataUrl);
-    } finally {
-      uploadingPhotoIdsRef.current.delete(photoId);
-      setPendingPhotosCount(uploadingPhotoIdsRef.current.size + photoUploadQueueRef.current.size);
-    }
-  }, []);
-
-  const flushPhotoUploadQueue = useCallback(async () => {
-    const entries = Array.from(photoUploadQueueRef.current.entries());
-    for (const [photoId, dataUrl] of entries) {
-      if (!sessionRef.current) break;
-      await uploadSinglePhotoToSession(photoId, dataUrl);
-    }
-  }, [uploadSinglePhotoToSession]);
-
-  const uploadLocalAuditPhotosIfMissing = useCallback(
-    async (audit: AuditRecord) => {
-      if (!sessionRef.current) return;
-      const ids = collectAuditPhotoIds(audit);
-      for (const photoId of ids) {
-        if (!sessionRef.current) break;
-        if (serverPhotoIdsRef.current.has(photoId)) continue;
-        const dataUrl =
-          photoUrlsRef.current[photoId] ?? (await getPhotoDataUrl(photoId).catch(() => null));
-        if (dataUrl) {
-          await uploadSinglePhotoToSession(photoId, dataUrl);
-        }
+      if (msg.type === 'audit:update') {
+        if (!isValidAuditRecordShape(msg.audit)) return;
+        const remoteAudit = msg.audit;
+        onReceiveRemoteAuditRef.current(remoteAudit);
+        setLastSyncedAt(
+          typeof msg.syncedAt === 'string' ? msg.syncedAt : new Date().toISOString()
+        );
+        return;
       }
-    },
-    [uploadSinglePhotoToSession]
-  );
 
-  const downloadPhotoFromSession = useCallback(async (photoId: string) => {
-    const sess = sessionRef.current;
-    if (!sess) return;
-    if (downloadingPhotoIdsRef.current.has(photoId)) return;
-
-    // Skip if already present locally
-    const existingMem = photoUrlsRef.current[photoId];
-    if (existingMem) {
-      serverPhotoIdsRef.current.add(photoId);
-      return;
-    }
-    const existingDb = await getPhotoDataUrl(photoId).catch(() => null);
-    if (existingDb) {
-      serverPhotoIdsRef.current.add(photoId);
-      onReceiveRemotePhotoRef.current(photoId, existingDb);
-      return;
-    }
-
-    downloadingPhotoIdsRef.current.add(photoId);
-    setDownloadingPhotosCount(downloadingPhotoIdsRef.current.size);
-
-    try {
-      const res = await fetch(
-        `/api/sync/sessions/${encodeURIComponent(sess.code)}/photos/${encodeURIComponent(photoId)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${sess.token}`,
-          },
-        }
-      );
-      if (!res.ok) return;
-      const payload = (await res.json()) as { dataUrl?: string };
-      if (typeof payload.dataUrl === 'string' && payload.dataUrl.startsWith('data:image/')) {
-        await savePhotoDataUrl(photoId, payload.dataUrl);
-        serverPhotoIdsRef.current.add(photoId);
-        onReceiveRemotePhotoRef.current(photoId, payload.dataUrl);
-        setLastSyncedAt(new Date().toISOString());
-      }
-    } catch {
-      // Ignore transient network errors; will retry on reconnect
-    } finally {
-      downloadingPhotoIdsRef.current.delete(photoId);
-      setDownloadingPhotosCount(downloadingPhotoIdsRef.current.size);
-    }
-  }, []);
-
-  const downloadMissingAuditPhotos = useCallback(
-    async (audit: AuditRecord, serverIds?: string[]) => {
-      const targetIds = new Set<string>(serverIds ?? []);
-      for (const id of collectAuditPhotoIds(audit)) {
-        targetIds.add(id);
-      }
-      for (const photoId of targetIds) {
-        if (!sessionRef.current) break;
-        void downloadPhotoFromSession(photoId);
-      }
-    },
-    [downloadPhotoFromSession]
-  );
-
-  const sendAuditNow = useCallback((audit: AuditRecord) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      pendingAuditRef.current = audit;
-      return;
-    }
-    pendingAuditRef.current = null;
-    ws.send(
-      JSON.stringify({
-        type: 'audit:push',
-        audit,
-      })
-    );
-  }, []);
-
-  const connectWebSocket = useCallback(
-    (sessionCode: string, sessionToken: string, deviceRole: SyncDeviceRole, isJoining: boolean) => {
-      if (wsRef.current) {
+      if (msg.type === 'photo:blob') {
+        const photoId = typeof msg.photoId === 'string' ? msg.photoId : '';
+        if (!PHOTO_ID_REGEX.test(photoId) || !isValidImageDataUrl(msg.dataUrl)) return;
+        setDownloadingPhotosCount((n) => n + 1);
         try {
-          wsRef.current.close();
+          await savePhotoDataUrl(photoId, msg.dataUrl);
+          peerPhotoIdsRef.current.add(photoId);
+          onReceiveRemotePhotoRef.current(photoId, msg.dataUrl);
+          setLastSyncedAt(new Date().toISOString());
+        } finally {
+          setDownloadingPhotosCount((n) => Math.max(0, n - 1));
+        }
+        return;
+      }
+
+      if (msg.type === 'photo:deleted') {
+        const photoId = typeof msg.photoId === 'string' ? msg.photoId : '';
+        if (!PHOTO_ID_REGEX.test(photoId)) return;
+        peerPhotoIdsRef.current.delete(photoId);
+        await deletePhotoDataUrl(photoId).catch(() => {});
+        onRemotePhotoDeletedRef.current(photoId);
+        return;
+      }
+
+      if (msg.type === 'session:ended') {
+        intentionalCloseRef.current = true;
+        clearTimers();
+        destroyPeerObjects();
+        sessionRef.current = null;
+        peerPhotoIdsRef.current.clear();
+        photoUploadQueueRef.current.clear();
+        setStatus('idle');
+        setRole(null);
+        setCode(null);
+        setFormattedCode(null);
+        setPeers([]);
+        setPendingPhotosCount(0);
+        setDownloadingPhotosCount(0);
+        onToastRef.current(
+          'Live sync ended by paired device. Your audit remains saved locally.',
+          'info'
+        );
+      }
+    },
+    [
+      clearTimers,
+      destroyPeerObjects,
+      flushPhotoQueue,
+      sendAuditNow,
+      syncLocalAuditPhotos,
+    ]
+  );
+
+  const attachConnection = useCallback(
+    (conn: DataConnection, deviceRole: SyncDeviceRole, onUnexpectedClose: () => void) => {
+      if (connRef.current && connRef.current !== conn) {
+        try {
+          connRef.current.close();
         } catch {
           // ignore
         }
-        wsRef.current = null;
       }
+      connRef.current = conn;
+      incomingFramesRef.current.clear();
+      peerPhotoIdsRef.current.clear();
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws/sync`;
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
+      const onOpen = () => {
+        if (connectTimeoutRef.current !== null) {
+          window.clearTimeout(connectTimeoutRef.current);
+          connectTimeoutRef.current = null;
+        }
         reconnectAttemptRef.current = 0;
-        ws.send(
-          JSON.stringify({
-            type: 'auth',
-            code: sessionCode,
-            token: sessionToken,
-            clientId: clientIdRef.current,
-            role: deviceRole,
-          })
+
+        const localAudit = activeAuditRef.current;
+        const localPhotoIds = Object.keys(photoUrlsRef.current).filter((id) =>
+          PHOTO_ID_REGEX.test(id)
+        );
+
+        void enqueueFramedMessage({
+          type: 'hello',
+          clientId: clientIdRef.current,
+          role: deviceRole,
+          hasAudit: auditHasMeaningfulData(localAudit),
+          auditUpdatedAt: localAudit.updatedAt,
+          photoIds: localPhotoIds,
+        });
+
+        onToastRef.current(
+          deviceRole === 'laptop'
+            ? 'Phone connected directly. Live sync is active.'
+            : 'Connected to laptop. Findings & photos will sync live.',
+          'success'
         );
 
         if (pingTimerRef.current !== null) {
           window.clearInterval(pingTimerRef.current);
         }
         pingTimerRef.current = window.setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'ping' }));
+          if (conn.open) {
+            const pingFrame: WireFrame = { t: 'ping', ts: Date.now() };
+            conn.send(pingFrame);
           }
-        }, 25_000);
+        }, 15_000);
       };
 
-      ws.onmessage = (event) => {
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        } catch {
+      if (conn.open) {
+        onOpen();
+      } else {
+        conn.on('open', onOpen);
+      }
+
+      conn.on('data', (raw: unknown) => {
+        if (!raw || typeof raw !== 'object') return;
+        const frame = raw as WireFrame;
+
+        if (frame.t === 'ping') {
+          if (conn.open) conn.send({ t: 'pong', ts: frame.ts } satisfies WireFrame);
           return;
         }
+        if (frame.t === 'pong') return;
 
-        if (msg.type === 'pong') return;
-
-        if (msg.type === 'sync:init') {
-          const peerList = Array.isArray(msg.peers) ? (msg.peers as SyncPeerInfo[]) : [];
-          const otherPeers = peerList.filter((p) => p.clientId !== clientIdRef.current);
-          const photoIds = Array.isArray(msg.photoIds)
-            ? (msg.photoIds as string[])
-            : [];
-          photoIds.forEach((id) => serverPhotoIdsRef.current.add(id));
-
-          setPeers(peerList);
-          setStatus(otherPeers.length > 0 ? 'connected' : 'waiting');
-          setError(null);
-
-          const serverAudit = (msg.audit as AuditRecord | null) ?? null;
-          const localAudit = activeAuditRef.current;
-
-          if (pendingAuditRef.current) {
-            // Reconnected after offline edits — push our latest queued audit
-            sendAuditNow(pendingAuditRef.current);
-            void flushPhotoUploadQueue();
-            void uploadLocalAuditPhotosIfMissing(pendingAuditRef.current);
-          } else if (isJoining) {
-            // First-time join handshake
-            const phoneHasData = auditHasMeaningfulData(localAudit);
-            const serverHasData = auditHasMeaningfulData(serverAudit);
-
-            if (deviceRole === 'phone' && (phoneHasData || !serverHasData)) {
-              // Phone pushes its active audit to the laptop immediately
-              sendAuditNow(localAudit);
-              void uploadLocalAuditPhotosIfMissing(localAudit);
-            } else if (serverAudit) {
-              // Adopt the room's active audit (e.g., phone started blank while laptop already picked a store)
-              onReceiveRemoteAuditRef.current(serverAudit);
-              void downloadMissingAuditPhotos(serverAudit, photoIds);
-            }
-          } else {
-            // Host reconnected or joined its own room
-            if (serverAudit && auditHasMeaningfulData(serverAudit)) {
-              // If peer pushed while host was briefly away, pull it
-              const serverTs = Date.parse(serverAudit.updatedAt || '0');
-              const localTs = Date.parse(localAudit.updatedAt || '0');
-              if (serverTs > localTs) {
-                onReceiveRemoteAuditRef.current(serverAudit);
-                void downloadMissingAuditPhotos(serverAudit, photoIds);
-              } else {
-                void uploadLocalAuditPhotosIfMissing(localAudit);
-              }
-            } else if (auditHasMeaningfulData(localAudit)) {
-              void uploadLocalAuditPhotosIfMissing(localAudit);
+        if (frame.t === 'm') {
+          if (
+            typeof frame.id !== 'string' ||
+            typeof frame.total !== 'number' ||
+            frame.total < 1 ||
+            frame.total > MAX_CHUNKS_PER_MESSAGE
+          ) {
+            return;
+          }
+          // Prune stale incomplete assemblies older than 30s
+          const now = Date.now();
+          for (const [k, v] of incomingFramesRef.current.entries()) {
+            if (now - v.startedAt > 30_000) {
+              incomingFramesRef.current.delete(k);
             }
           }
-
-          // Mark subsequent reconnects as non-initial
-          if (sessionRef.current) {
-            sessionRef.current.isJoining = false;
-          }
-          return;
-        }
-
-        if (msg.type === 'peers:update') {
-          const peerList = Array.isArray(msg.peers) ? (msg.peers as SyncPeerInfo[]) : [];
-          const otherPeers = peerList.filter((p) => p.clientId !== clientIdRef.current);
-          setPeers((prev) => {
-            const prevOther = prev.filter((p) => p.clientId !== clientIdRef.current).length;
-            if (prevOther === 0 && otherPeers.length > 0) {
-              const joinedRole = otherPeers[0]?.role === 'phone' ? 'Phone' : 'Laptop';
-              onToastRef.current(`${joinedRole} connected. Live sync is active.`, 'success');
-            }
-            return peerList;
+          incomingFramesRef.current.set(frame.id, {
+            total: frame.total,
+            received: 0,
+            parts: new Array(frame.total),
+            startedAt: now,
           });
-          setStatus(otherPeers.length > 0 ? 'connected' : 'waiting');
           return;
         }
 
-        if (msg.type === 'audit:ack') {
-          if (typeof msg.syncedAt === 'string') {
-            setLastSyncedAt(msg.syncedAt);
+        if (frame.t === 'c') {
+          const assembly = incomingFramesRef.current.get(frame.id);
+          if (!assembly) return;
+          if (
+            typeof frame.idx !== 'number' ||
+            frame.idx < 0 ||
+            frame.idx >= assembly.total ||
+            typeof frame.d !== 'string'
+          ) {
+            return;
           }
-          return;
-        }
-
-        if (msg.type === 'audit:update') {
-          const remoteAudit = msg.audit as AuditRecord | undefined;
-          if (!remoteAudit) return;
-          onReceiveRemoteAuditRef.current(remoteAudit);
-          setLastSyncedAt(
-            typeof msg.syncedAt === 'string' ? msg.syncedAt : new Date().toISOString()
-          );
-          void downloadMissingAuditPhotos(remoteAudit);
-          return;
-        }
-
-        if (msg.type === 'photo:ready') {
-          const photoId = typeof msg.photoId === 'string' ? msg.photoId : '';
-          if (photoId) {
-            serverPhotoIdsRef.current.add(photoId);
-            void downloadPhotoFromSession(photoId);
+          if (assembly.parts[frame.idx] === undefined) {
+            assembly.parts[frame.idx] = frame.d;
+            assembly.received += 1;
           }
-          return;
-        }
-
-        if (msg.type === 'photo:deleted') {
-          const photoId = typeof msg.photoId === 'string' ? msg.photoId : '';
-          if (photoId) {
-            serverPhotoIdsRef.current.delete(photoId);
-            void deletePhotoDataUrl(photoId).catch(() => {});
-            onRemotePhotoDeletedRef.current(photoId);
+          if (assembly.received === assembly.total) {
+            incomingFramesRef.current.delete(frame.id);
+            try {
+              const joined = assembly.parts.join('');
+              const decoded = JSON.parse(joined) as Record<string, unknown>;
+              if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+                void handleDecodedMessage(decoded);
+              }
+            } catch {
+              // Ignore malformed message
+            }
           }
-          return;
         }
+      });
 
-        if (msg.type === 'session:ended') {
-          intentionalCloseRef.current = true;
-          clearTimers();
-          sessionRef.current = null;
-          serverPhotoIdsRef.current.clear();
-          photoUploadQueueRef.current.clear();
-          setStatus('idle');
-          setRole(null);
-          setCode(null);
-          setFormattedCode(null);
-          setPeers([]);
-          setPendingPhotosCount(0);
-          setDownloadingPhotosCount(0);
-          onToastRef.current(
-            msg.reason === 'expired'
-              ? 'Live sync session expired due to inactivity.'
-              : 'Live sync session ended. Your audit remains saved locally.',
-            'info'
-          );
-        }
-      };
-
-      ws.onclose = (ev) => {
+      conn.on('close', () => {
         if (pingTimerRef.current !== null) {
           window.clearInterval(pingTimerRef.current);
           pingTimerRef.current = null;
         }
-        if (wsRef.current === ws) {
-          wsRef.current = null;
+        if (connRef.current === conn) {
+          connRef.current = null;
         }
+        if (intentionalCloseRef.current || !sessionRef.current) return;
+        onUnexpectedClose();
+      });
 
-        if (intentionalCloseRef.current || !sessionRef.current) {
-          return;
-        }
-
-        // Permanent auth/session expiry close codes
-        if (ev.code === 4003 || ev.code === 4004) {
-          sessionRef.current = null;
-          setStatus('error');
-          setError('Sync session expired. Generate a new pair code on your laptop.');
-          return;
-        }
-
-        // Transient drop — auto-reconnect with bounded backoff
-        setStatus('reconnecting');
-        const delayMs = Math.min(8000, 1000 * Math.pow(1.6, reconnectAttemptRef.current));
-        reconnectAttemptRef.current += 1;
-        reconnectTimerRef.current = window.setTimeout(() => {
-          const active = sessionRef.current;
-          if (active && !intentionalCloseRef.current) {
-            connectWebSocket(active.code, active.token, active.role, active.isJoining);
-          }
-        }, delayMs);
-      };
+      conn.on('error', () => {
+        if (intentionalCloseRef.current || !sessionRef.current) return;
+        onUnexpectedClose();
+      });
     },
-    [
-      clearTimers,
-      downloadMissingAuditPhotos,
-      downloadPhotoFromSession,
-      flushPhotoUploadQueue,
-      sendAuditNow,
-      uploadLocalAuditPhotosIfMissing,
-    ]
+    [enqueueFramedMessage, handleDecodedMessage]
   );
 
   const startHostSession = useCallback(
     async (deviceRole: SyncDeviceRole = 'laptop') => {
       intentionalCloseRef.current = false;
       clearTimers();
+      destroyPeerObjects();
       setError(null);
+      setSuggestOfflineFallback(false);
       setStatus('creating');
 
-      try {
-        const currentAudit = activeAuditRef.current;
-        const res = await fetch('/api/sync/sessions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audit: auditHasMeaningfulData(currentAudit) ? currentAudit : null,
-          }),
-        });
-        const data = (await res.json()) as {
-          code?: string;
-          formattedCode?: string;
-          sessionToken?: string;
-          error?: string;
-        };
-        if (!res.ok || !data.code || !data.sessionToken) {
-          throw new Error(data.error || 'Could not start live sync session.');
+      const pairCode = generatePairCode();
+      const peerId = `${PEER_PREFIX}${pairCode}`;
+
+      const peer = new Peer(peerId, {
+        config: { iceServers: ICE_SERVERS },
+        debug: 0,
+      });
+      peerRef.current = peer;
+
+      connectTimeoutRef.current = window.setTimeout(() => {
+        if (peerRef.current === peer && !peer.open) {
+          destroyPeerObjects();
+          sessionRef.current = null;
+          setStatus('error');
+          setSuggestOfflineFallback(true);
+          setError(
+            'Could not reach peer-to-peer signaling on this network. Your Wi-Fi firewall may block WebRTC — try the Offline File tab instead.'
+          );
         }
+      }, 14_000);
 
-        serverPhotoIdsRef.current.clear();
-        photoUploadQueueRef.current.clear();
-        sessionRef.current = {
-          code: data.code,
-          token: data.sessionToken,
-          role: deviceRole,
-          isJoining: false,
-        };
+      peer.on('open', () => {
+        if (connectTimeoutRef.current !== null) {
+          window.clearTimeout(connectTimeoutRef.current);
+          connectTimeoutRef.current = null;
+        }
+        sessionRef.current = { code: pairCode, role: deviceRole };
         setRole(deviceRole);
-        setCode(data.code);
-        setFormattedCode(data.formattedCode || formatPairCodeDisplay(data.code));
+        setCode(pairCode);
+        setFormattedCode(formatPairCodeDisplay(pairCode));
         setIncomingPairCode(null);
+        setPeers([
+          {
+            clientId: clientIdRef.current,
+            role: deviceRole,
+            connectedAt: new Date().toISOString(),
+          },
+        ]);
+        setStatus('waiting');
+      });
 
-        connectWebSocket(data.code, data.sessionToken, deviceRole, false);
-      } catch (err) {
+      peer.on('connection', (conn) => {
+        attachConnection(conn, deviceRole, () => {
+          // Phone dropped — keep laptop waiting for automatic reconnect
+          setPeers([
+            {
+              clientId: clientIdRef.current,
+              role: deviceRole,
+              connectedAt: new Date().toISOString(),
+            },
+          ]);
+          setStatus('waiting');
+        });
+      });
+
+      peer.on('disconnected', () => {
+        if (intentionalCloseRef.current || !peerRef.current) return;
+        try {
+          peer.reconnect();
+        } catch {
+          // ignore
+        }
+      });
+
+      peer.on('error', (err: { type?: string; message?: string }) => {
+        if (intentionalCloseRef.current) return;
+        clearTimers();
+        if (err.type === 'unavailable-id') {
+          // Rare collision — retry automatically with a fresh code
+          void startHostSession(deviceRole);
+          return;
+        }
         setStatus('error');
-        setError(err instanceof Error ? err.message : 'Failed to create sync session.');
-      }
+        setSuggestOfflineFallback(true);
+        setError(
+          'Peer-to-peer connection could not be started on this network. You can use the Offline File tab to transfer audits with photos anytime.'
+        );
+      });
     },
-    [clearTimers, connectWebSocket]
+    [attachConnection, clearTimers, destroyPeerObjects]
+  );
+
+  const dialLaptopPeer = useCallback(
+    (peer: Peer, normalizedCode: string, deviceRole: SyncDeviceRole) => {
+      const targetId = `${PEER_PREFIX}${normalizedCode}`;
+      const conn = peer.connect(targetId, {
+        reliable: true,
+        serialization: 'json',
+      });
+
+      if (connectTimeoutRef.current !== null) {
+        window.clearTimeout(connectTimeoutRef.current);
+      }
+      connectTimeoutRef.current = window.setTimeout(() => {
+        if (!conn.open && sessionRef.current) {
+          setStatus('error');
+          setSuggestOfflineFallback(true);
+          setError(
+            'Could not reach your laptop. Confirm the laptop session is open, or use the Offline File tab if store Wi-Fi blocks direct connections.'
+          );
+        }
+      }, 14_000);
+
+      attachConnection(conn, deviceRole, () => {
+        // Phone lost direct connection -> auto-retry dialing the same laptop pair code
+        setStatus('reconnecting');
+        const delayMs = Math.min(8000, 1200 * Math.pow(1.6, reconnectAttemptRef.current));
+        reconnectAttemptRef.current += 1;
+        reconnectTimerRef.current = window.setTimeout(() => {
+          const activePeer = peerRef.current;
+          const activeSess = sessionRef.current;
+          if (!intentionalCloseRef.current && activePeer && !activePeer.destroyed && activeSess) {
+            if (activePeer.disconnected) {
+              try {
+                activePeer.reconnect();
+              } catch {
+                // ignore
+              }
+            }
+            dialLaptopPeer(activePeer, activeSess.code, activeSess.role);
+          }
+        }, delayMs);
+      });
+    },
+    [attachConnection]
   );
 
   const joinSession = useCallback(
     async (rawCode: string, deviceRole: SyncDeviceRole = 'phone') => {
       const normalized = normalizePairCodeInput(rawCode);
-      if (normalized.length !== 8) {
+      if (normalized.length !== CODE_LENGTH) {
         setError('Enter the full 8-character pair code shown on your laptop.');
         return;
       }
 
       intentionalCloseRef.current = false;
       clearTimers();
+      destroyPeerObjects();
       setError(null);
+      setSuggestOfflineFallback(false);
       setStatus('joining');
 
-      try {
-        const res = await fetch(
-          `/api/sync/sessions/${encodeURIComponent(normalized)}/join`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-          }
-        );
-        const data = (await res.json()) as {
-          code?: string;
-          formattedCode?: string;
-          sessionToken?: string;
-          error?: string;
-        };
-        if (!res.ok || !data.code || !data.sessionToken) {
-          throw new Error(data.error || 'Pair code not found or expired.');
+      sessionRef.current = { code: normalized, role: deviceRole };
+      setRole(deviceRole);
+      setCode(normalized);
+      setFormattedCode(formatPairCodeDisplay(normalized));
+      setIncomingPairCode(null);
+
+      const joinerId = `${PEER_PREFIX}${normalized}-p-${clientIdRef.current.slice(-6)}`;
+      const peer = new Peer(joinerId, {
+        config: { iceServers: ICE_SERVERS },
+        debug: 0,
+      });
+      peerRef.current = peer;
+
+      connectTimeoutRef.current = window.setTimeout(() => {
+        if (peerRef.current === peer && !connRef.current?.open) {
+          destroyPeerObjects();
+          sessionRef.current = null;
+          setStatus('error');
+          setSuggestOfflineFallback(true);
+          setError(
+            'Connection timed out. Make sure the laptop QR screen is still open, or switch to the Offline File tab to send your audit file.'
+          );
         }
+      }, 15_000);
 
-        serverPhotoIdsRef.current.clear();
-        photoUploadQueueRef.current.clear();
-        sessionRef.current = {
-          code: data.code,
-          token: data.sessionToken,
-          role: deviceRole,
-          isJoining: true,
-        };
-        setRole(deviceRole);
-        setCode(data.code);
-        setFormattedCode(data.formattedCode || formatPairCodeDisplay(data.code));
-        setIncomingPairCode(null);
+      peer.on('open', () => {
+        dialLaptopPeer(peer, normalized, deviceRole);
+      });
 
-        connectWebSocket(data.code, data.sessionToken, deviceRole, true);
-      } catch (err) {
+      peer.on('error', (err: { type?: string; message?: string }) => {
+        if (intentionalCloseRef.current) return;
+        clearTimers();
+        if (err.type === 'peer-unavailable') {
+          destroyPeerObjects();
+          sessionRef.current = null;
+          setStatus('error');
+          setSuggestOfflineFallback(false);
+          setError(
+            'Pair code not found. Make sure your laptop still has the live session open and check the 8-character code.'
+          );
+          return;
+        }
         setStatus('error');
-        setError(err instanceof Error ? err.message : 'Could not join sync session.');
-      }
+        setSuggestOfflineFallback(true);
+        setError(
+          'Direct peer-to-peer connection was blocked by this network. Use the Offline File tab to share your audit package to your laptop.'
+        );
+      });
     },
-    [clearTimers, connectWebSocket]
+    [clearTimers, destroyPeerObjects, dialLaptopPeer]
   );
 
   const endSession = useCallback(async () => {
-    const sess = sessionRef.current;
     intentionalCloseRef.current = true;
     clearTimers();
-    sessionRef.current = null;
-
-    if (wsRef.current) {
+    if (connRef.current?.open) {
       try {
-        wsRef.current.close(1000, 'Ended by user');
+        await enqueueFramedMessage({ type: 'session:ended' });
       } catch {
         // ignore
       }
-      wsRef.current = null;
     }
-
-    if (sess) {
-      try {
-        await fetch(`/api/sync/sessions/${encodeURIComponent(sess.code)}`, {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${sess.token}`,
-          },
-        });
-      } catch {
-        // ignore network failure on cleanup
-      }
-    }
-
-    serverPhotoIdsRef.current.clear();
+    destroyPeerObjects();
+    sessionRef.current = null;
+    peerPhotoIdsRef.current.clear();
     photoUploadQueueRef.current.clear();
+    sendingPhotoCountRef.current = 0;
+
     setStatus('idle');
     setRole(null);
     setCode(null);
@@ -676,8 +833,9 @@ export function useDeviceSync({
     setPendingPhotosCount(0);
     setDownloadingPhotosCount(0);
     setError(null);
+    setSuggestOfflineFallback(false);
     onToastRef.current('Live sync disconnected. Audit data stays saved on this device.', 'info');
-  }, [clearTimers]);
+  }, [clearTimers, destroyPeerObjects, enqueueFramedMessage]);
 
   const pushAuditUpdate = useCallback(
     (audit: AuditRecord, immediate = false) => {
@@ -686,12 +844,10 @@ export function useDeviceSync({
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
-
       if (immediate) {
         sendAuditNow(audit);
         return;
       }
-
       pendingAuditRef.current = audit;
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = null;
@@ -706,46 +862,34 @@ export function useDeviceSync({
   const syncUploadedPhoto = useCallback(
     (photoId: string, dataUrl: string) => {
       if (!sessionRef.current) return;
-      void uploadSinglePhotoToSession(photoId, dataUrl);
+      void sendPhotoOverChannel(photoId, dataUrl);
     },
-    [uploadSinglePhotoToSession]
+    [sendPhotoOverChannel]
   );
 
-  const syncDeletedPhoto = useCallback(async (photoId: string) => {
-    const sess = sessionRef.current;
-    if (!sess) return;
-    serverPhotoIdsRef.current.delete(photoId);
-    photoUploadQueueRef.current.delete(photoId);
-    try {
-      await fetch(
-        `/api/sync/sessions/${encodeURIComponent(sess.code)}/photos/${encodeURIComponent(photoId)}`,
-        {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${sess.token}`,
-            'x-soca-client-id': clientIdRef.current,
-          },
-        }
-      );
-    } catch {
-      // ignore network cleanup errors
-    }
-  }, []);
+  const syncDeletedPhoto = useCallback(
+    async (photoId: string) => {
+      if (!sessionRef.current) return;
+      peerPhotoIdsRef.current.delete(photoId);
+      photoUploadQueueRef.current.delete(photoId);
+      if (connRef.current?.open) {
+        await enqueueFramedMessage({
+          type: 'photo:deleted',
+          photoId,
+        });
+      }
+    },
+    [enqueueFramedMessage]
+  );
 
-  // Cleanup on unmount
+  // Clean up on unmount
   useEffect(() => {
     return () => {
       intentionalCloseRef.current = true;
       clearTimers();
-      if (wsRef.current) {
-        try {
-          wsRef.current.close(1000, 'Unmount');
-        } catch {
-          // ignore
-        }
-      }
+      destroyPeerObjects();
     };
-  }, [clearTimers]);
+  }, [clearTimers, destroyPeerObjects]);
 
   const otherPeersCount = peers.filter((p) => p.clientId !== clientIdRef.current).length;
   const isPairedSession =
@@ -763,9 +907,13 @@ export function useDeviceSync({
     pendingPhotosCount,
     downloadingPhotosCount,
     error,
+    suggestOfflineFallback,
     incomingPairCode,
     dismissIncomingPairCode: () => setIncomingPairCode(null),
-    clearError: () => setError(null),
+    clearError: () => {
+      setError(null);
+      setSuggestOfflineFallback(false);
+    },
     startHostSession,
     joinSession,
     endSession,

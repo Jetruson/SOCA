@@ -1,12 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Check,
   Copy,
+  Download,
+  FileUp,
+  FolderArchive,
   Laptop,
   Link2,
   Loader2,
   RefreshCw,
+  Share2,
   Smartphone,
   Unplug,
   X,
@@ -32,12 +36,18 @@ interface DeviceSyncModalProps {
   pendingPhotosCount: number;
   downloadingPhotosCount: number;
   error: string | null;
+  suggestOfflineFallback: boolean;
   incomingPairCode: string | null;
+  activeBranchLabel: string;
+  activeAuditSummaryLine: string;
+  isTransferringFile: boolean;
   onDismissIncomingPairCode: () => void;
   onClearError: () => void;
   onStartHostSession: (role: SyncDeviceRole) => Promise<void>;
   onJoinSession: (rawCode: string, role: SyncDeviceRole) => Promise<void>;
   onEndSession: () => Promise<void>;
+  onExportTransferFile: (preferNativeShare: boolean) => Promise<void>;
+  onImportTransferFile: (file: File) => Promise<void>;
 }
 
 const QrCodeSvg: React.FC<{ value: string }> = ({ value }) => {
@@ -87,6 +97,8 @@ const QrCodeSvg: React.FC<{ value: string }> = ({ value }) => {
   );
 };
 
+type SyncModalTab = 'receive' | 'send' | 'file';
+
 export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   isOpen,
   onClose,
@@ -99,14 +111,20 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
   pendingPhotosCount,
   downloadingPhotosCount,
   error,
+  suggestOfflineFallback,
   incomingPairCode,
+  activeBranchLabel,
+  activeAuditSummaryLine,
+  isTransferringFile,
   onDismissIncomingPairCode,
   onClearError,
   onStartHostSession,
   onJoinSession,
   onEndSession,
+  onExportTransferFile,
+  onImportTransferFile,
 }) => {
-  const [selectedTab, setSelectedTab] = useState<'receive' | 'send'>(() => {
+  const [selectedTab, setSelectedTab] = useState<SyncModalTab>(() => {
     if (incomingPairCode) return 'send';
     return typeof window !== 'undefined' && window.innerWidth < 1024 ? 'send' : 'receive';
   });
@@ -114,6 +132,12 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     incomingPairCode ? formatPairCodeDisplay(incomingPairCode) : ''
   );
   const [copiedField, setCopiedField] = useState<'code' | 'link' | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const supportsFileShare = useMemo(() => {
+    if (typeof navigator === 'undefined') return false;
+    return typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  }, []);
 
   // Sync incoming QR code into input when detected
   useEffect(() => {
@@ -172,6 +196,13 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
     await onJoinSession(codeInput, 'phone');
   };
 
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await onImportTransferFile(file);
+  };
+
   const formattedSyncTime = lastSyncedAt
     ? new Date(lastSyncedAt).toLocaleTimeString([], {
         hour: '2-digit',
@@ -211,16 +242,16 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
               id="device-sync-dialog-title"
               className="text-base font-bold text-slate-900 dark:text-slate-100"
             >
-              Phone-to-Laptop Live Sync
+              Phone-to-Laptop Sync
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Record on your phone and stream findings &amp; photos straight to your laptop
+              Direct live sync with QR code, or offline transfer file with photos
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close Live Sync"
+            aria-label="Close Phone-to-Laptop Sync"
             className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200/90 bg-[#F3F5F8] text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-300 dark:hover:bg-slate-800 shrink-0"
           >
             <X className="h-5 w-5" />
@@ -230,36 +261,51 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
           {error && (
-            <div className="flex items-start justify-between gap-3 rounded-xl border border-red-200/90 bg-red-50/80 px-3.5 py-3 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/35 dark:text-red-200">
-              <p className="leading-relaxed">{error}</p>
-              <button
-                type="button"
-                onClick={onClearError}
-                className="shrink-0 font-semibold underline"
-              >
-                Dismiss
-              </button>
+            <div className="rounded-xl border border-red-200/90 bg-red-50/80 px-3.5 py-3 text-xs text-red-900 space-y-2.5 dark:border-red-900/60 dark:bg-red-950/35 dark:text-red-200">
+              <div className="flex items-start justify-between gap-3">
+                <p className="leading-relaxed">{error}</p>
+                <button
+                  type="button"
+                  onClick={onClearError}
+                  className="shrink-0 font-semibold underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+              {suggestOfflineFallback && selectedTab !== 'file' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearError();
+                    setSelectedTab('file');
+                  }}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-300/90 bg-white px-3 py-1.5 text-xs font-semibold text-red-900 hover:bg-red-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-100"
+                >
+                  <FolderArchive className="h-3.5 w-3.5" />
+                  <span>Switch to Offline Transfer File</span>
+                </button>
+              )}
             </div>
           )}
 
           {!isSessionActive ? (
             <>
-              {/* Role Mode Segmented Switcher */}
-              <div className="grid grid-cols-2 gap-1 rounded-xl bg-[#EEF2F6] p-1 dark:bg-[#0B1220]">
+              {/* 3-Tab Mode Switcher: Receive / Send / Offline File */}
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-[#EEF2F6] p-1 dark:bg-[#0B1220]">
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedTab('receive');
                     onClearError();
                   }}
-                  className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
                     selectedTab === 'receive'
                       ? 'bg-[#FCFDFE] text-[#0F2942] shadow-xs dark:bg-[#1E293B] dark:text-sky-300'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                   }`}
                 >
-                  <Laptop className="h-4 w-4 shrink-0" />
-                  <span>Receive on Laptop</span>
+                  <Laptop className="h-3.5 w-3.5 shrink-0" />
+                  <span>Laptop</span>
                 </button>
                 <button
                   type="button"
@@ -267,27 +313,42 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     setSelectedTab('send');
                     onClearError();
                   }}
-                  className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
                     selectedTab === 'send'
                       ? 'bg-[#FCFDFE] text-[#0F2942] shadow-xs dark:bg-[#1E293B] dark:text-sky-300'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                   }`}
                 >
-                  <Smartphone className="h-4 w-4 shrink-0" />
-                  <span>Send from Phone</span>
+                  <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                  <span>Phone</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedTab('file');
+                    onClearError();
+                  }}
+                  className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    selectedTab === 'file'
+                      ? 'bg-[#FCFDFE] text-[#0F2942] shadow-xs dark:bg-[#1E293B] dark:text-sky-300'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  <FolderArchive className="h-3.5 w-3.5 shrink-0" />
+                  <span>Offline File</span>
                 </button>
               </div>
 
-              {selectedTab === 'receive' ? (
+              {selectedTab === 'receive' && (
                 <div className="space-y-4">
                   <div className="rounded-2xl border border-slate-200/90 bg-[#F3F5F8]/70 p-4 space-y-2 dark:border-slate-800 dark:bg-[#0B1220]/70">
                     <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Open a live receiving session on this laptop
+                      Receive live findings on this laptop
                     </p>
                     <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                      Generates a private one-time QR code and 8-character pair code with no
-                      login needed. Every score, note, store detail, and compressed photo you
-                      record on your phone appears here automatically and saves locally for
+                      Generates a direct peer-to-peer QR code and 8-character pair code with no
+                      login or server needed. Every score, note, store detail, and compressed photo
+                      recorded on your phone streams directly to this browser and saves locally for
                       PowerPoint and Excel export.
                     </p>
                   </div>
@@ -301,7 +362,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     {status === 'creating' ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        <span>Creating Live Session…</span>
+                        <span>Generating Pair Code &amp; QR…</span>
                       </>
                     ) : (
                       <>
@@ -311,7 +372,9 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     )}
                   </button>
                 </div>
-              ) : (
+              )}
+
+              {selectedTab === 'send' && (
                 <form onSubmit={handleJoinSubmit} className="space-y-4">
                   {incomingPairCode && (
                     <div className="flex items-center justify-between gap-2 rounded-xl border border-sky-200/90 bg-sky-50/80 px-3.5 py-2.5 text-xs text-[#0F2942] dark:border-sky-800/60 dark:bg-sky-950/35 dark:text-sky-200">
@@ -352,7 +415,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                       className="w-full min-h-[52px] rounded-xl border border-slate-300/90 bg-[#F3F5F8]/70 px-4 py-2.5 text-center font-mono text-xl font-bold tracking-[0.2em] text-slate-900 placeholder:text-slate-400 placeholder:tracking-[0.15em] focus:border-[#0F2942] focus:bg-[#FCFDFE] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0B1220] dark:text-slate-100 dark:placeholder:text-slate-600 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
                     />
                     <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                      Or simply point your phone camera at the QR code on your laptop screen.
+                      Or point your phone camera at the QR code shown on your laptop screen.
                     </p>
                   </div>
 
@@ -364,7 +427,7 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     {status === 'joining' ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        <span>Connecting to Laptop…</span>
+                        <span>Connecting Directly to Laptop…</span>
                       </>
                     ) : (
                       <>
@@ -375,11 +438,92 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                   </button>
                 </form>
               )}
+
+              {selectedTab === 'file' && (
+                <div className="space-y-4">
+                  <div className="rounded-2xl border border-slate-200/90 bg-[#F3F5F8]/70 p-4 space-y-2.5 dark:border-slate-800 dark:bg-[#0B1220]/70">
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Export from Phone (1-Click Package)
+                    </p>
+                    <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                      Packages <strong className="text-slate-800 dark:text-slate-200">{activeBranchLabel}</strong>{' '}
+                      ({activeAuditSummaryLine}) plus all compressed evidence photos into one{' '}
+                      <span className="font-mono">.soca.json</span> file. Works completely offline
+                      or behind strict store firewalls.
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                      {supportsFileShare && (
+                        <button
+                          type="button"
+                          disabled={isTransferringFile}
+                          onClick={() => void onExportTransferFile(true)}
+                          className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl bg-[#0F2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#173A5C] dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 transition-colors whitespace-nowrap disabled:opacity-60"
+                        >
+                          {isTransferringFile ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Share2 className="h-4 w-4" />
+                          )}
+                          <span>Share Audit File</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isTransferringFile}
+                        onClick={() => void onExportTransferFile(false)}
+                        className={`inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-60 ${
+                          supportsFileShare
+                            ? 'border border-slate-300/90 bg-[#FCFDFE] text-slate-700 hover:bg-slate-100/80 dark:border-slate-700 dark:bg-[#131D2E] dark:text-slate-200 dark:hover:bg-slate-800'
+                            : 'sm:col-span-2 bg-[#0F2942] text-white hover:bg-[#173A5C] dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400'
+                        }`}
+                      >
+                        {isTransferringFile ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Download className="h-4 w-4" />
+                        )}
+                        <span>Download .soca.json</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200/90 bg-[#F3F5F8]/70 p-4 space-y-2.5 dark:border-slate-800 dark:bg-[#0B1220]/70">
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Import onto Laptop
+                    </p>
+                    <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                      Open a <span className="font-mono">.soca.json</span> transfer file sent from
+                      your phone to load all scores, notes, store info, and evidence photos ready
+                      for PowerPoint and Excel export.
+                    </p>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".json,.soca.json,application/json"
+                      onChange={handleFileChange}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={isTransferringFile}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex w-full min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100/80 dark:border-slate-700 dark:bg-[#131D2E] dark:text-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+                    >
+                      {isTransferringFile ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <FileUp className="h-4 w-4 text-[#0F2942] dark:text-sky-400" />
+                      )}
+                      <span>Choose .soca.json File to Import</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           ) : (
-            /* Active Session View */
+            /* Active P2P Session View */
             <div className="space-y-5">
-              {/* Real WebSocket Connection Status Banner */}
+              {/* Real Peer-to-Peer Connection Status Banner */}
               <div
                 className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-3.5 ${
                   status === 'connected'
@@ -401,35 +545,35 @@ export const DeviceSyncModal: React.FC<DeviceSyncModalProps> = ({
                     <p className="text-sm font-bold">
                       {status === 'connected'
                         ? role === 'phone'
-                          ? 'Paired with Laptop · Syncing Live'
-                          : 'Phone Connected · Receiving Live'
+                          ? 'Paired with Laptop · Direct P2P'
+                          : 'Phone Connected · Direct P2P'
                         : status === 'reconnecting'
-                        ? 'Reconnecting… edits queued locally'
-                        : 'Waiting for phone to connect…'}
+                        ? 'Reconnecting… edits saved locally'
+                        : 'Waiting for phone to scan or enter code…'}
                     </p>
                     <p className="text-xs opacity-80 tabular-nums">
                       {otherPeersCount > 0
-                        ? `${otherPeersCount + 1} devices in session`
-                        : 'Scan the QR code or enter the code below on your phone'}
+                        ? 'End-to-end encrypted direct sync active'
+                        : 'Keep this laptop tab open while scanning on your phone'}
                       {formattedSyncTime ? ` · Last synced ${formattedSyncTime}` : ''}
                     </p>
                   </div>
                 </div>
               </div>
 
-              {/* Photo Transfer Activity (only when actively transferring) */}
+              {/* Photo Transfer Activity */}
               {(pendingPhotosCount > 0 || downloadingPhotosCount > 0) && (
                 <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F2942] dark:text-sky-400" />
                   <span>
                     {pendingPhotosCount > 0
-                      ? `Sending ${pendingPhotosCount} compressed photo${pendingPhotosCount === 1 ? '' : 's'}…`
+                      ? `Streaming ${pendingPhotosCount} compressed photo${pendingPhotosCount === 1 ? '' : 's'}…`
                       : `Receiving ${downloadingPhotosCount} compressed photo${downloadingPhotosCount === 1 ? '' : 's'}…`}
                   </span>
                 </div>
               )}
 
-              {/* QR Code & Pair Code Card (Always visible on Host, compact code on Phone) */}
+              {/* QR Code & Pair Code Card */}
               {formattedCode && (
                 <div className="rounded-2xl border border-slate-200/90 bg-[#F3F5F8]/70 p-4 sm:p-5 dark:border-slate-800 dark:bg-[#0B1220]/70">
                   {role === 'laptop' && pairUrl && (
