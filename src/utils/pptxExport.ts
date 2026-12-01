@@ -840,41 +840,32 @@ export async function buildExecutivePptx(
   });
 
   // =========================================================================
-  // SLIDE 3: DEDICATED COMMENDATIONS & KEY FINDINGS (2-Column Paginated)
+  // SLIDE 3+: DEDICATED COMMENDATIONS SLIDE(S), FOLLOWED BY OBSERVATIONS SLIDE(S)
   // =========================================================================
   const cleanCommendations = commAndFindings.commendations
     .map((s) => s.trim())
     .filter(Boolean);
-  const cleanFindings = commAndFindings.findings
+  const cleanObservations = commAndFindings.findings
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const commItemsFinal =
-    cleanCommendations.length > 0
-      ? cleanCommendations
-      : ['No specific commendations recorded for this branch visit.'];
-  const findItemsFinal =
-    cleanFindings.length > 0
-      ? cleanFindings
-      : ['Zero compliance findings recorded for this branch visit.'];
+  const narrativeCardY = CONTENT_TOP_Y;
+  const narrativeCardH = CONTENT_MAX_Y - CONTENT_TOP_Y; // 5.70" (1.08 -> 6.78)
+  const narrativeHeaderH = 0.48;
+  const narrativeBodyH = narrativeCardH - narrativeHeaderH - 0.34; // 4.88" usable bullet area
+  const narrativeFontSize = 12;
+  const narrativeTextW = CONTENT_W - 0.6; // 11.63" wide full-width single column
 
-  const cfCardW = 5.98;
-  const cfGap = 0.27; // 5.98 + 0.27 + 5.98 = 12.23 exact
-  const cfCardY = CONTENT_TOP_Y;
-  const cfCardH = CONTENT_MAX_Y - CONTENT_TOP_Y; // 5.70" (1.08 -> 6.78)
-  const cfBodyH = cfCardH - 0.68; // 5.02" available inside each card below header strip
-  const cfFontSize = 9.8;
-  const cfTextW = cfCardW - 0.44; // 5.54"
-
-  const paginateBulletColumn = (entries: string[]): string[][] => {
+  const paginateFullWidthBullets = (entries: string[]): string[][] => {
     const pages: string[][] = [];
     let current: string[] = [];
     let usedH = 0;
 
     for (const raw of entries) {
-      const text = truncateText(raw, 230);
-      const itemH = estimateTextHeightIn(text, cfTextW, cfFontSize, 4) + 0.14;
-      if (current.length > 0 && usedH + itemH > cfBodyH) {
+      const text = truncateText(raw, 320);
+      // Account for 10pt paragraph spacing (~0.14") plus bullet indent safety margin
+      const itemH = estimateTextHeightIn(text, narrativeTextW - 0.25, narrativeFontSize, 4) + 0.17;
+      if (current.length > 0 && usedH + itemH > narrativeBodyH) {
         pages.push(current);
         current = [text];
         usedH = itemH;
@@ -887,132 +878,137 @@ export async function buildExecutivePptx(
     return pages.length > 0 ? pages : [['—']];
   };
 
-  const commPages = paginateBulletColumn(commItemsFinal);
-  const findPages = paginateBulletColumn(findItemsFinal);
-  const cfTotalPages = Math.max(commPages.length, findPages.length);
+  const addFullWidthNarrativeSlides = (config: {
+    slideTitle: string;
+    subtitle: string;
+    cardHeading: string;
+    totalCount: number;
+    entries: string[];
+    emptyFallback: string;
+    accent: string;
+    tint: string;
+    borderColor: string;
+  }) => {
+    const itemsToRender =
+      config.entries.length > 0 ? config.entries : [config.emptyFallback];
+    const pages = paginateFullWidthBullets(itemsToRender);
+    const totalPages = pages.length;
 
-  for (let pIdx = 0; pIdx < cfTotalPages; pIdx += 1) {
-    slideCount += 1;
-    const cfSlide = pptx.addSlide();
-    cfSlide.background = { color: COLORS.slateCanvas };
+    pages.forEach((pageEntries, pIdx) => {
+      slideCount += 1;
+      const slide = pptx.addSlide();
+      slide.background = { color: COLORS.slateCanvas };
 
-    addSlideHeader(
-      cfSlide,
-      cfTotalPages > 1
-        ? `Commendations & Key Findings (${pIdx + 1}/${cfTotalPages})`
-        : 'Commendations & Key Findings',
-      'Recognized branch strengths alongside priority compliance findings observed on site',
-      branchLabel,
-      slideCount
-    );
+      addSlideHeader(
+        slide,
+        totalPages > 1
+          ? `${config.slideTitle} (${pIdx + 1}/${totalPages})`
+          : config.slideTitle,
+        config.subtitle,
+        branchLabel,
+        slideCount
+      );
 
-    const leftEntries = commPages[pIdx] ?? [];
-    const rightEntries = findPages[pIdx] ?? [];
-
-    const cfColumns = [
-      {
+      // Full-width white card
+      slide.addShape('rect', {
         x: CONTENT_X,
-        heading: 'COMMENDATIONS',
-        countText: `${cleanCommendations.length} ${cleanCommendations.length === 1 ? 'Item' : 'Items'}`,
-        accent: COLORS.green,
-        tint: COLORS.greenBg,
-        borderColor: 'BBF7D0',
-        entries: leftEntries,
-        continuedText: 'All commendations listed on previous slide.',
-      },
-      {
-        x: CONTENT_X + cfCardW + cfGap,
-        heading: 'KEY FINDINGS',
-        countText: `${cleanFindings.length} ${cleanFindings.length === 1 ? 'Item' : 'Items'}`,
-        accent: COLORS.red,
-        tint: COLORS.redBg,
-        borderColor: 'FECACA',
-        entries: rightEntries,
-        continuedText: 'All findings listed on previous slide.',
-      },
-    ];
-
-    cfColumns.forEach((col) => {
-      cfSlide.addShape('rect', {
-        x: col.x,
-        y: cfCardY,
-        w: cfCardW,
-        h: cfCardH,
+        y: narrativeCardY,
+        w: CONTENT_W,
+        h: narrativeCardH,
         fill: { color: COLORS.white },
         line: { color: COLORS.border, width: 0.75 },
       });
 
-      cfSlide.addShape('rect', {
-        x: col.x,
-        y: cfCardY,
-        w: cfCardW,
-        h: 0.46,
-        fill: { color: col.tint },
-        line: { color: col.borderColor, width: 0.5 },
+      // Tinted card header strip
+      slide.addShape('rect', {
+        x: CONTENT_X,
+        y: narrativeCardY,
+        w: CONTENT_W,
+        h: narrativeHeaderH,
+        fill: { color: config.tint },
+        line: { color: config.borderColor, width: 0.5 },
       });
 
-      cfSlide.addText(col.heading, {
-        x: col.x + 0.18,
-        y: cfCardY + 0.08,
-        w: 3.6,
-        h: 0.3,
+      slide.addText(config.cardHeading, {
+        x: CONTENT_X + 0.24,
+        y: narrativeCardY + 0.08,
+        w: 6.5,
+        h: 0.32,
         fontFace: 'Calibri',
-        fontSize: 11,
+        fontSize: 12,
         bold: true,
-        color: col.accent,
+        color: config.accent,
         valign: 'middle',
         margin: 0,
       });
 
-      cfSlide.addText(col.countText, {
-        x: col.x + cfCardW - 1.68,
-        y: cfCardY + 0.08,
-        w: 1.5,
-        h: 0.3,
+      const countLabel =
+        totalPages > 1
+          ? `${config.totalCount} ${config.totalCount === 1 ? 'Item' : 'Items'} · Page ${pIdx + 1} of ${totalPages}`
+          : `${config.totalCount} ${config.totalCount === 1 ? 'Item' : 'Items'}`;
+
+      slide.addText(countLabel, {
+        x: CONTENT_X + CONTENT_W - 3.24,
+        y: narrativeCardY + 0.08,
+        w: 3.0,
+        h: 0.32,
         align: 'right',
         valign: 'middle',
         fontFace: 'Calibri',
-        fontSize: 9.5,
+        fontSize: 10,
         bold: true,
         color: COLORS.textMuted,
         margin: 0,
       });
 
-      if (col.entries.length > 0) {
-        cfSlide.addText(
-          col.entries.map((line) => ({
-            text: line,
-            options: { bullet: true, breakLine: true },
-          })),
-          {
-            x: col.x + 0.22,
-            y: cfCardY + 0.6,
-            w: cfTextW,
-            h: cfCardH - 0.76,
-            fontFace: 'Calibri',
-            fontSize: cfFontSize,
-            color: COLORS.textDark,
-            valign: 'top',
-            paraSpaceAfter: 7,
-            shrinkText: true,
-            margin: 0,
-          }
-        );
-      } else {
-        cfSlide.addText(col.continuedText, {
-          x: col.x + 0.22,
-          y: cfCardY + 0.7,
-          w: cfTextW,
-          h: 0.4,
+      slide.addText(
+        pageEntries.map((line) => ({
+          text: line,
+          options: { bullet: true, breakLine: true },
+        })),
+        {
+          x: CONTENT_X + 0.3,
+          y: narrativeCardY + narrativeHeaderH + 0.18,
+          w: narrativeTextW,
+          h: narrativeCardH - narrativeHeaderH - 0.32,
           fontFace: 'Calibri',
-          fontSize: 9.5,
-          italic: true,
-          color: COLORS.textSoft,
+          fontSize: narrativeFontSize,
+          color: config.entries.length > 0 ? COLORS.textDark : COLORS.textSoft,
+          italic: config.entries.length === 0,
+          valign: 'top',
+          paraSpaceAfter: 10,
+          shrinkText: true,
           margin: 0,
-        });
-      }
+        }
+      );
     });
-  }
+  };
+
+  // First: Commendations only
+  addFullWidthNarrativeSlides({
+    slideTitle: 'Commendations',
+    subtitle: 'Recognized branch strengths and high-compliance practices observed on site',
+    cardHeading: 'COMMENDATIONS',
+    totalCount: cleanCommendations.length,
+    entries: cleanCommendations,
+    emptyFallback: 'No specific commendations recorded for this branch visit.',
+    accent: COLORS.green,
+    tint: COLORS.greenBg,
+    borderColor: 'BBF7D0',
+  });
+
+  // Next: Observations only
+  addFullWidthNarrativeSlides({
+    slideTitle: 'Observations',
+    subtitle: 'Compliance observations and priority operational gaps recorded during the branch audit',
+    cardHeading: 'OBSERVATIONS',
+    totalCount: cleanObservations.length,
+    entries: cleanObservations,
+    emptyFallback: 'Zero compliance observations recorded for this branch visit.',
+    accent: COLORS.red,
+    tint: COLORS.redBg,
+    borderColor: 'FECACA',
+  });
 
   // =========================================================================
   // SLIDE 4: DEDICATED EXECUTIVE SUMMARY & INSIGHTS (3 Spacious Columns)
