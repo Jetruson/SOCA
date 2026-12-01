@@ -55,6 +55,170 @@ function truncateText(text: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
+interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+/**
+ * Fallback binary header dimension reader for PNG, JPEG, and WebP base64 data URLs.
+ * Ensures true aspect ratio is preserved even if DOM Image decoding is unavailable.
+ */
+function parseImageDimensionsFromBase64(dataUrl: string): ImageDimensions | null {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return null;
+  const base64 = dataUrl.slice(commaIdx + 1).trim();
+  if (!base64) return null;
+
+  let bytes: Uint8Array;
+  try {
+    if (typeof atob === 'function') {
+      // Only decode up to the first 64 KB — plenty to locate PNG IHDR, WebP header, or JPEG SOF
+      const sampleChars = Math.min(base64.length, 88000);
+      const alignedChars = sampleChars - (sampleChars % 4);
+      const bin = atob(base64.slice(0, alignedChars));
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  if (bytes.length < 24) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at bytes 16..23
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const width =
+      ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0;
+    const height =
+      ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0;
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === 'VP8X') {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8 ') {
+      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8L' && bytes.length >= 25) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  // JPEG: FF D8 followed by marker segments until a Start-of-Frame (SOF) marker
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < bytes.length) {
+      while (offset < bytes.length && bytes[offset] !== 0xff) {
+        offset += 1;
+      }
+      while (offset < bytes.length && bytes[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= bytes.length) break;
+      const marker = bytes[offset];
+      offset += 1;
+
+      // Standalone markers without length field
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (offset + 2 > bytes.length) break;
+      const segLen = (bytes[offset] << 8) | bytes[offset + 1];
+      if (segLen < 2) break;
+
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 <= bytes.length) {
+        const height = (bytes[offset + 3] << 8) | bytes[offset + 4];
+        const width = (bytes[offset + 5] << 8) | bytes[offset + 6];
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += segLen;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Measures the natural pixel width and height of an image data URL.
+ * Uses browser Image decoding first, falling back to binary header parsing.
+ */
+async function measureImageDataUrl(dataUrl: string): Promise<ImageDimensions | null> {
+  if (typeof Image !== 'undefined') {
+    const domDims = await new Promise<ImageDimensions | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          resolve({ width: img.naturalWidth, height: img.naturalHeight });
+        } else {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    });
+    if (domDims) return domDims;
+  }
+  return parseImageDimensionsFromBase64(dataUrl);
+}
+
+/**
+ * Calculates exact aspect-ratio-preserving image bounds (in inches) centered
+ * inside the target slot so PowerPoint/Google Slides/Keynote never distort photos.
+ */
+function computeContainedImageRect(
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+  dims: ImageDimensions | null
+): { x: number; y: number; w: number; h: number } {
+  const naturalW = dims && dims.width > 0 ? dims.width : 4;
+  const naturalH = dims && dims.height > 0 ? dims.height : 3;
+  const scale = Math.min(boxW / naturalW, boxH / naturalH);
+  const drawW = Number((naturalW * scale).toFixed(4));
+  const drawH = Number((naturalH * scale).toFixed(4));
+  const drawX = Number((boxX + (boxW - drawW) / 2).toFixed(4));
+  const drawY = Number((boxY + (boxH - drawH) / 2).toFixed(4));
+  return { x: drawX, y: drawY, w: drawW, h: drawH };
+}
+
 /**
  * Conservatively estimates wrapped text height in inches for Calibri across
  * PowerPoint, Google Slides, Keynote, and WPS Office so table rows never expand
@@ -254,6 +418,15 @@ export async function buildExecutivePptx(
       }
     }
   }
+
+  // Measure true pixel dimensions for every attached photo so slide placement never stretches images
+  const photoDimMap: Record<string, ImageDimensions> = {};
+  await Promise.all(
+    Object.entries(photoDataMap).map(async ([photoId, dataUrl]) => {
+      const dims = await measureImageDataUrl(dataUrl);
+      if (dims) photoDimMap[photoId] = dims;
+    })
+  );
 
   const pptx = new PptxGenJS();
   // True PowerPoint Widescreen 16:9 (13.333" x 7.50") — note: LAYOUT_16x9 in pptxgenjs is 10" x 5.625"!
@@ -993,14 +1166,23 @@ export async function buildExecutivePptx(
       ? `Base Wt: ${secSum.baseWeight}% -> Eff. Wt: ${secSum.effectiveWeight.toFixed(1)}%`
       : `Weight: ${secSum.baseWeight}%`;
 
-    const secPhotos: Array<{ itemLabel: string; photo: PhotoEvidenceMeta; dataUrl?: string }> = [];
+    const secPhotos: Array<{
+      itemLabel: string;
+      photo: PhotoEvidenceMeta;
+      dataUrl?: string;
+      dims?: ImageDimensions;
+      isPortrait: boolean;
+    }> = [];
     for (const item of section.items) {
       const resp = audit.responses[item.id];
       for (const p of resp?.photos ?? []) {
+        const dims = photoDimMap[p.id];
         secPhotos.push({
           itemLabel: `${item.code} ${item.title}`,
           photo: p,
           dataUrl: photoDataMap[p.id],
+          dims,
+          isPortrait: Boolean(dims && dims.height > dims.width * 1.02),
         });
       }
     }
@@ -1226,7 +1408,8 @@ export async function buildExecutivePptx(
         firstBatch.forEach((entry, photoIdx) => {
           const cardH = firstBatch.length === 1 ? 4.35 : 2.75;
           const py = CONTENT_TOP_Y + photoIdx * 2.91; // 1.08 + 2.91 + 2.75 = 6.74 <= 6.78
-          const imgH = firstBatch.length === 1 ? 3.2 : 1.76;
+          const imgH = firstBatch.length === 1 ? 3.2 : 1.74;
+          const pad = 0.14;
 
           secSlide.addShape('rect', {
             x: rightX,
@@ -1238,19 +1421,25 @@ export async function buildExecutivePptx(
           });
 
           if (entry.dataUrl) {
+            const rect = computeContainedImageRect(
+              rightX + pad,
+              py + pad,
+              rightW - pad * 2,
+              imgH,
+              entry.dims ?? null
+            );
             secSlide.addImage({
               data: entry.dataUrl,
-              x: rightX + 0.12,
-              y: py + 0.12,
-              w: rightW - 0.24,
-              h: imgH,
-              sizing: { type: 'contain', w: rightW - 0.24, h: imgH },
+              x: rect.x,
+              y: rect.y,
+              w: rect.w,
+              h: rect.h,
             });
           } else {
             secSlide.addText('Photo stored locally', {
-              x: rightX + 0.12,
+              x: rightX + pad,
               y: py + 0.5,
-              w: rightW - 0.24,
+              w: rightW - pad * 2,
               h: 0.6,
               align: 'center',
               valign: 'middle',
@@ -1261,9 +1450,9 @@ export async function buildExecutivePptx(
           }
 
           secSlide.addText(truncateText(entry.photo.caption.trim() || entry.itemLabel, 88), {
-            x: rightX + 0.12,
-            y: py + imgH + 0.16,
-            w: rightW - 0.24,
+            x: rightX + pad,
+            y: py + pad + imgH + 0.08,
+            w: rightW - pad * 2,
             h: 0.44,
             fontFace: 'Calibri',
             fontSize: 8.5,
@@ -1276,9 +1465,9 @@ export async function buildExecutivePptx(
 
           if (entry.photo.oneDriveUrl) {
             secSlide.addText('Open Original in OneDrive', {
-              x: rightX + 0.12,
+              x: rightX + pad,
               y: py + cardH - 0.28,
-              w: rightW - 0.24,
+              w: rightW - pad * 2,
               h: 0.22,
               fontFace: 'Calibri',
               fontSize: 8.2,
@@ -1289,9 +1478,9 @@ export async function buildExecutivePptx(
             });
           } else {
             secSlide.addText(`Evidence: ${truncateText(entry.photo.fileName, 44)}`, {
-              x: rightX + 0.12,
+              x: rightX + pad,
               y: py + cardH - 0.28,
-              w: rightW - 0.24,
+              w: rightW - pad * 2,
               h: 0.22,
               fontFace: 'Calibri',
               fontSize: 8,
@@ -1303,10 +1492,27 @@ export async function buildExecutivePptx(
       }
     });
 
-    // Overflow photo gallery slides for 3+ photos in a section (2x2 grid in 12.23")
+    // Overflow photo gallery slides for 3+ photos in a section:
+    // Automatically uses taller 2-up side-by-side cards for portrait phone photos,
+    // and compact 2x2 grid cards (up to 4/slide) for landscape/square photos.
     const remainingPhotos = secPhotos.slice(2);
-    for (let i = 0; i < remainingPhotos.length; i += 4) {
-      const photoChunk = remainingPhotos.slice(i, i + 4);
+    let remIdx = 0;
+    while (remIdx < remainingPhotos.length) {
+      const nextTwo = remainingPhotos.slice(remIdx, remIdx + 2);
+      const hasPortraitInNextTwo = nextTwo.some((entry) => entry.isPortrait);
+      let photoChunk: typeof remainingPhotos;
+      if (hasPortraitInNextTwo) {
+        photoChunk = nextTwo;
+      } else {
+        photoChunk = [];
+        for (let k = remIdx; k < Math.min(remainingPhotos.length, remIdx + 4); k += 1) {
+          if (remainingPhotos[k].isPortrait) break;
+          photoChunk.push(remainingPhotos[k]);
+        }
+      }
+      const useTallSideBySide = hasPortraitInNextTwo || photoChunk.length <= 2;
+      remIdx += photoChunk.length;
+
       slideCount += 1;
       const contSlide = pptx.addSlide();
       contSlide.background = { color: COLORS.slateCanvas };
@@ -1318,62 +1524,187 @@ export async function buildExecutivePptx(
         slideCount
       );
 
-      photoChunk.forEach((entry, idx) => {
-        const col = idx % 2;
-        const row = Math.floor(idx / 2);
-        const gx = CONTENT_X + col * 6.23;
-        const gy = CONTENT_TOP_Y + row * 2.91; // 1.08 + 2.91 + 2.75 = 6.74 <= 6.78
+      if (useTallSideBySide) {
+        // Taller 2-up side-by-side layout (each card spans full 5.70" height)
         const gw = 6.0;
-        const gh = 2.75;
+        const gh = CONTENT_MAX_Y - CONTENT_TOP_Y; // 5.70" (1.08 -> 6.78)
+        const pad = 0.16;
+        const imgSlotH = 4.62;
 
-        contSlide.addShape('rect', {
-          x: gx,
-          y: gy,
-          w: gw,
-          h: gh,
-          fill: { color: COLORS.white },
-          line: { color: COLORS.border, width: 0.75 },
-        });
+        photoChunk.forEach((entry, idx) => {
+          const gx = CONTENT_X + idx * 6.23; // 6.0 + 0.23 gap + 6.0 = 12.23 exact
+          const gy = CONTENT_TOP_Y;
 
-        if (entry.dataUrl) {
-          contSlide.addImage({
-            data: entry.dataUrl,
-            x: gx + 0.12,
-            y: gy + 0.12,
-            w: gw - 0.24,
-            h: 1.76,
-            sizing: { type: 'contain', w: gw - 0.24, h: 1.76 },
+          contSlide.addShape('rect', {
+            x: gx,
+            y: gy,
+            w: gw,
+            h: gh,
+            fill: { color: COLORS.white },
+            line: { color: COLORS.border, width: 0.75 },
           });
-        }
 
-        contSlide.addText(truncateText(entry.photo.caption.trim() || entry.itemLabel, 100), {
-          x: gx + 0.14,
-          y: gy + 1.94,
-          w: gw - 0.28,
-          h: 0.42,
-          fontFace: 'Calibri',
-          fontSize: 8.8,
-          bold: true,
-          color: COLORS.textDark,
-          shrinkText: true,
-          margin: 0,
-        });
+          if (entry.dataUrl) {
+            const rect = computeContainedImageRect(
+              gx + pad,
+              gy + pad,
+              gw - pad * 2,
+              imgSlotH,
+              entry.dims ?? null
+            );
+            contSlide.addImage({
+              data: entry.dataUrl,
+              x: rect.x,
+              y: rect.y,
+              w: rect.w,
+              h: rect.h,
+            });
+          } else {
+            contSlide.addText('Photo stored locally', {
+              x: gx + pad,
+              y: gy + 1.9,
+              w: gw - pad * 2,
+              h: 0.6,
+              align: 'center',
+              valign: 'middle',
+              fontFace: 'Calibri',
+              fontSize: 10,
+              color: COLORS.textSoft,
+            });
+          }
 
-        if (entry.photo.oneDriveUrl) {
-          contSlide.addText('Open Original in OneDrive', {
-            x: gx + 0.14,
-            y: gy + gh - 0.28,
-            w: gw - 0.28,
-            h: 0.22,
+          contSlide.addText(truncateText(entry.photo.caption.trim() || entry.itemLabel, 115), {
+            x: gx + pad,
+            y: gy + pad + imgSlotH + 0.1,
+            w: gw - pad * 2,
+            h: 0.44,
             fontFace: 'Calibri',
-            fontSize: 8.2,
-            color: COLORS.blueLink,
-            underline: { style: 'sng' },
-            hyperlink: { url: entry.photo.oneDriveUrl },
+            fontSize: 9,
+            bold: true,
+            color: COLORS.textDark,
+            valign: 'top',
+            shrinkText: true,
             margin: 0,
           });
-        }
-      });
+
+          if (entry.photo.oneDriveUrl) {
+            contSlide.addText('Open Original in OneDrive', {
+              x: gx + pad,
+              y: gy + gh - 0.3,
+              w: gw - pad * 2,
+              h: 0.22,
+              fontFace: 'Calibri',
+              fontSize: 8.2,
+              color: COLORS.blueLink,
+              underline: { style: 'sng' },
+              hyperlink: { url: entry.photo.oneDriveUrl },
+              margin: 0,
+            });
+          } else {
+            contSlide.addText(`Evidence: ${truncateText(entry.photo.fileName, 54)}`, {
+              x: gx + pad,
+              y: gy + gh - 0.3,
+              w: gw - pad * 2,
+              h: 0.22,
+              fontFace: 'Calibri',
+              fontSize: 8,
+              color: COLORS.textSoft,
+              margin: 0,
+            });
+          }
+        });
+      } else {
+        // Standard 2x2 grid for landscape / square photos (up to 4 per slide)
+        const gw = 6.0;
+        const gh = 2.75;
+        const pad = 0.14;
+        const imgSlotH = 1.74;
+
+        photoChunk.forEach((entry, idx) => {
+          const col = idx % 2;
+          const row = Math.floor(idx / 2);
+          const gx = CONTENT_X + col * 6.23;
+          const gy = CONTENT_TOP_Y + row * 2.91; // 1.08 + 2.91 + 2.75 = 6.74 <= 6.78
+
+          contSlide.addShape('rect', {
+            x: gx,
+            y: gy,
+            w: gw,
+            h: gh,
+            fill: { color: COLORS.white },
+            line: { color: COLORS.border, width: 0.75 },
+          });
+
+          if (entry.dataUrl) {
+            const rect = computeContainedImageRect(
+              gx + pad,
+              gy + pad,
+              gw - pad * 2,
+              imgSlotH,
+              entry.dims ?? null
+            );
+            contSlide.addImage({
+              data: entry.dataUrl,
+              x: rect.x,
+              y: rect.y,
+              w: rect.w,
+              h: rect.h,
+            });
+          } else {
+            contSlide.addText('Photo stored locally', {
+              x: gx + pad,
+              y: gy + 0.6,
+              w: gw - pad * 2,
+              h: 0.6,
+              align: 'center',
+              valign: 'middle',
+              fontFace: 'Calibri',
+              fontSize: 9.5,
+              color: COLORS.textSoft,
+            });
+          }
+
+          contSlide.addText(truncateText(entry.photo.caption.trim() || entry.itemLabel, 100), {
+            x: gx + pad,
+            y: gy + pad + imgSlotH + 0.08,
+            w: gw - pad * 2,
+            h: 0.42,
+            fontFace: 'Calibri',
+            fontSize: 8.8,
+            bold: true,
+            color: COLORS.textDark,
+            valign: 'top',
+            shrinkText: true,
+            margin: 0,
+          });
+
+          if (entry.photo.oneDriveUrl) {
+            contSlide.addText('Open Original in OneDrive', {
+              x: gx + pad,
+              y: gy + gh - 0.28,
+              w: gw - pad * 2,
+              h: 0.22,
+              fontFace: 'Calibri',
+              fontSize: 8.2,
+              color: COLORS.blueLink,
+              underline: { style: 'sng' },
+              hyperlink: { url: entry.photo.oneDriveUrl },
+              margin: 0,
+            });
+          } else {
+            contSlide.addText(`Evidence: ${truncateText(entry.photo.fileName, 54)}`, {
+              x: gx + pad,
+              y: gy + gh - 0.28,
+              w: gw - pad * 2,
+              h: 0.22,
+              fontFace: 'Calibri',
+              fontSize: 8,
+              color: COLORS.textSoft,
+              margin: 0,
+            });
+          }
+        });
+      }
     }
   }
 
