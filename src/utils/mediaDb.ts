@@ -70,36 +70,61 @@ export async function getPhotosMap(photoIds: string[]): Promise<Record<string, s
 }
 
 /**
- * Compresses an uploaded/captured image File to a crisp JPEG data URL (max 1280px edge)
- * so multi-photo audits stay fast in IndexedDB, OneDrive uploads, and PPTX generation.
+ * Compresses an uploaded/captured image File to a crisp JPEG data URL.
+ * When `cropToSquare` is true (camera captures), crops to a centered 1:1 square.
+ * Gallery uploads keep their original aspect ratio by default.
  */
-export function compressImageFile(file: File, maxDimension = 1280, quality = 0.82): Promise<string> {
+export function compressImageFile(
+  file: File,
+  maxDimension = 1280,
+  quality = 0.82,
+  cropToSquare = false
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
-        let { width, height } = img;
-        if (width > maxDimension || height > maxDimension) {
-          if (width >= height) {
-            height = Math.round((height * maxDimension) / width);
-            width = maxDimension;
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+
+        let sx = 0;
+        let sy = 0;
+        let sw = srcW;
+        let sh = srcH;
+        let outW = srcW;
+        let outH = srcH;
+
+        if (cropToSquare) {
+          const squareEdge = Math.min(srcW, srcH);
+          sx = Math.floor((srcW - squareEdge) / 2);
+          sy = Math.floor((srcH - squareEdge) / 2);
+          sw = squareEdge;
+          sh = squareEdge;
+          const targetEdge = Math.min(maxDimension, squareEdge);
+          outW = targetEdge;
+          outH = targetEdge;
+        } else if (outW > maxDimension || outH > maxDimension) {
+          if (outW >= outH) {
+            outH = Math.round((outH * maxDimension) / outW);
+            outW = maxDimension;
           } else {
-            width = Math.round((width * maxDimension) / height);
-            height = maxDimension;
+            outW = Math.round((outW * maxDimension) / outH);
+            outH = maxDimension;
           }
         }
+
         const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
+        canvas.width = outW;
+        canvas.height = outH;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
           resolve(reader.result as string);
           return;
         }
         ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, width, height);
-        ctx.drawImage(img, 0, 0, width, height);
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
         resolve(canvas.toDataURL('image/jpeg', quality));
       };
       img.onerror = () => reject(new Error('Could not decode selected image file.'));

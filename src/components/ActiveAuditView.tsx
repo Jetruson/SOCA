@@ -33,6 +33,7 @@ import {
 } from '../types/soca';
 import { getIncludedSectionIdSet } from '../utils/scoring';
 import { PhotoLightbox } from './PhotoLightbox';
+import { SquareCameraModal } from './SquareCameraModal';
 
 interface ActiveAuditViewProps {
   audit: AuditRecord;
@@ -49,7 +50,11 @@ interface ActiveAuditViewProps {
   ) => void;
   onUpdateSelectedSections: (sectionIds: string[]) => void;
   onUpdateItemResponse: (itemId: string, updater: (prev: ItemResponse) => ItemResponse) => void;
-  onAttachPhotos: (itemId: string, files: FileList | null) => Promise<void>;
+  onAttachPhotos: (
+    itemId: string,
+    files: FileList | File[] | null,
+    options?: { cropToSquare?: boolean }
+  ) => Promise<void>;
   onDeletePhoto: (itemId: string, photoId: string) => Promise<void>;
   onRetryPhotoSync: (itemId: string, photoId: string) => Promise<void>;
   onStartNewAudit: () => void;
@@ -102,8 +107,12 @@ export const ActiveAuditView: React.FC<ActiveAuditViewProps> = ({
     itemTitle: string;
     photoId: string;
   } | null>(null);
+  const [cameraModalState, setCameraModalState] = useState<{
+    itemId: string;
+    itemCode: string;
+    itemTitle: string;
+  } | null>(null);
 
-  const cameraInputsRef = useRef<Record<string, HTMLInputElement | null>>({});
   const galleryInputsRef = useRef<Record<string, HTMLInputElement | null>>({});
 
   useEffect(() => {
@@ -296,15 +305,17 @@ export const ActiveAuditView: React.FC<ActiveAuditViewProps> = ({
     }));
   };
 
-  const handleFilesSelected = async (itemId: string, files: FileList | null) => {
+  const handleFilesSelected = async (
+    itemId: string,
+    files: FileList | File[] | null,
+    cropToSquare = false
+  ) => {
     if (!files || files.length === 0) return;
     setUploadingItemId(itemId);
     try {
-      await onAttachPhotos(itemId, files);
+      await onAttachPhotos(itemId, files, { cropToSquare });
     } finally {
       setUploadingItemId(null);
-      const camEl = cameraInputsRef.current[itemId];
-      if (camEl) camEl.value = '';
       const galEl = galleryInputsRef.current[itemId];
       if (galEl) galEl.value = '';
     }
@@ -1369,21 +1380,16 @@ export const ActiveAuditView: React.FC<ActiveAuditViewProps> = ({
                       {/* Compact Action Row: Photo Capture, Gallery, Progressive Add Note */}
                       <div className="mt-3.5 space-y-2.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            ref={(el) => {
-                              cameraInputsRef.current[item.id] = el;
-                            }}
-                            type="file"
-                            accept="image/*"
-                            capture="environment"
-                            multiple
-                            className="hidden"
-                            onChange={(e) => handleFilesSelected(item.id, e.target.files)}
-                          />
                           <button
                             type="button"
                             disabled={uploadingItemId === item.id}
-                            onClick={() => cameraInputsRef.current[item.id]?.click()}
+                            onClick={() =>
+                              setCameraModalState({
+                                itemId: item.id,
+                                itemCode: item.code,
+                                itemTitle: item.title,
+                              })
+                            }
                             className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-2 text-xs font-semibold text-slate-800 hover:border-[#0F2942] hover:bg-slate-100/80 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-200 dark:hover:border-sky-400 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
                           >
                             {uploadingItemId === item.id ? (
@@ -1765,6 +1771,21 @@ export const ActiveAuditView: React.FC<ActiveAuditViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Live 1:1 Square Camera Viewfinder Modal */}
+      {cameraModalState && (
+        <SquareCameraModal
+          itemCode={cameraModalState.itemCode}
+          itemTitle={cameraModalState.itemTitle}
+          onCaptureFile={async (file) => {
+            await handleFilesSelected(cameraModalState.itemId, [file], true);
+          }}
+          onFallbackFiles={async (files) => {
+            await handleFilesSelected(cameraModalState.itemId, files, true);
+          }}
+          onClose={() => setCameraModalState(null)}
+        />
       )}
 
       {/* Lightbox Modal */}

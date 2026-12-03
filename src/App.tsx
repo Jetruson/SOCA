@@ -515,15 +515,26 @@ export default function App() {
   );
 
   const handleAttachPhotos = useCallback(
-    async (itemId: string, files: FileList | null) => {
+    async (
+      itemId: string,
+      files: FileList | File[] | null,
+      options?: { cropToSquare?: boolean }
+    ) => {
       if (!files || files.length === 0) return;
 
+      const cropToSquare = Boolean(options?.cropToSquare);
+      const fileArray = Array.from(files);
       const addedMetas: Array<{ meta: PhotoEvidenceMeta; dataUrl: string }> = [];
 
-      for (let i = 0; i < files.length; i += 1) {
-        const file = files[i];
+      for (let i = 0; i < fileArray.length; i += 1) {
+        const file = fileArray[i];
         try {
-          const dataUrl = await compressImageFile(file);
+          const dataUrl = await compressImageFile(
+            file,
+            cropToSquare ? 1080 : 1280,
+            0.84,
+            cropToSquare
+          );
           const photoId = generateId('photo');
           await savePhotoDataUrl(photoId, dataUrl);
 
