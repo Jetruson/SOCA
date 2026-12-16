@@ -41,6 +41,145 @@ service cloud.firestore {
     }
 
     // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBranchAudit(data, auditId) {
+      return data.keys().hasAll([
+          'auditId',
+          'authorUid',
+          'authorName',
+          'visibility',
+          'branchName',
+          'branchCode',
+          'auditDate',
+          'storeManager',
+          'status',
+          'scorePercent',
+          'checkedItems',
+          'totalItems',
+          'photoCount',
+          'auditData',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'auditId',
+          'authorUid',
+          'authorName',
+          'visibility',
+          'branchName',
+          'branchCode',
+          'auditDate',
+          'storeManager',
+          'status',
+          'scorePercent',
+          'checkedItems',
+          'totalItems',
+          'photoCount',
+          'auditData',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.auditId)
+        && data.auditId == auditId
+        && isValidId(data.authorUid)
+        && data.authorUid == request.auth.uid
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 120
+        && data.visibility is string
+        && data.visibility == 'team'
+        && data.branchName is string
+        && data.branchName.size() <= 200
+        && data.branchCode is string
+        && data.branchCode.size() <= 60
+        && data.auditDate is string
+        && data.auditDate.size() <= 40
+        && data.storeManager is string
+        && data.storeManager.size() <= 120
+        && data.status is string
+        && data.status in ['in_progress', 'completed']
+        && data.scorePercent is number
+        && data.scorePercent >= 0
+        && data.scorePercent <= 100
+        && data.checkedItems is number
+        && data.checkedItems >= 0
+        && data.checkedItems <= 500
+        && data.totalItems is number
+        && data.totalItems >= 0
+        && data.totalItems <= 500
+        && data.photoCount is number
+        && data.photoCount >= 0
+        && data.photoCount <= 100
+        && data.auditData is map
+        && data.auditData.id is string
+        && data.auditData.id.size() >= 1
+        && data.auditData.id.size() <= 128
+        && data.auditData.sections is list
+        && data.auditData.sections.size() <= 30
+        && (data.auditData.sections.size() == 0 || data.auditData.sections[0] is map)
+        && data.auditData.selectedSectionIds is list
+        && data.auditData.selectedSectionIds.size() <= 30
+        && (data.auditData.selectedSectionIds.size() == 0 || data.auditData.selectedSectionIds[0] is string)
+        && data.auditData.responses is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBranchAuditPhoto(data, auditId, photoId) {
+      return data.keys().hasAll([
+          'auditId',
+          'authorUid',
+          'photoId',
+          'dataUrl',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'auditId',
+          'authorUid',
+          'photoId',
+          'dataUrl',
+          'createdAt'
+        ])
+        && isValidId(data.auditId)
+        && data.auditId == auditId
+        && isValidId(data.authorUid)
+        && data.authorUid == request.auth.uid
+        && isValidPhotoId(data.photoId)
+        && data.photoId == photoId
+        && data.dataUrl is string
+        && data.dataUrl.size() >= 30
+        && data.dataUrl.size() <= 900000
+        && data.dataUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        && data.createdAt is timestamp;
+    }
+
     function isValidDropSession(data, userId, sessionId) {
       return data.keys().hasAll([
           'ownerUid',
@@ -141,52 +280,172 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
-    // --- Owner-Scoped QR Drop Sessions ---
-    match /users/{userId}/dropSessions/{sessionId} {
+    // --- Private Owner-Only User Profiles (PII Isolation) ---
+    match /users/{userId} {
       allow get: if isVerifiedOwner(userId)
-        && isValidId(userId)
-        && isValidPairCode(sessionId);
+        && isValidId(userId);
 
-      allow list: if isVerifiedOwner(userId)
-        && resource.data.ownerUid == request.auth.uid;
+      allow list: if false;
 
       allow create: if isVerifiedOwner(userId)
         && isValidId(userId)
-        && isValidPairCode(sessionId)
-        && isValidDropSession(incoming(), userId, sessionId)
-        && incoming().status in ['waiting', 'uploading']
-        && !('auditData' in incoming())
+        && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isVerifiedOwner(userId)
         && isValidId(userId)
-        && isValidPairCode(sessionId)
-        && isValidDropSession(incoming(), userId, sessionId)
-        && existing().ownerUid == request.auth.uid
-        && existing().status != 'received'
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().code == existing().code
+        && isValidUserProfile(incoming(), userId)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action: Begin Photo Upload
+          // Action: Update Display Name or Synced Email
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // --- Owner-Scoped QR Drop Sessions ---
+      match /dropSessions/{sessionId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidPairCode(sessionId);
+
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidPairCode(sessionId)
+          && isValidDropSession(incoming(), userId, sessionId)
+          && incoming().status in ['waiting', 'uploading']
+          && !('auditData' in incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidPairCode(sessionId)
+          && isValidDropSession(incoming(), userId, sessionId)
+          && existing().ownerUid == request.auth.uid
+          && existing().status != 'received'
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().code == existing().code
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Begin Photo Upload
+            (
+              existing().status in ['waiting', 'uploading']
+              && incoming().status == 'uploading'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'photoCount', 'updatedAt'])
+            )
+            ||
+            // Action: Submit Completed Audit Record
+            (
+              existing().status in ['waiting', 'uploading', 'submitted']
+              && incoming().status == 'submitted'
+              && ('auditData' in incoming())
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'status',
+                'branchName',
+                'branchCode',
+                'auditDate',
+                'scorePercent',
+                'checkedItems',
+                'totalItems',
+                'photoCount',
+                'auditData',
+                'updatedAt'
+              ])
+            )
+            ||
+            // Action: Mark Received on Laptop (Terminal State)
+            (
+              existing().status == 'submitted'
+              && incoming().status == 'received'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidPairCode(sessionId)
+          && existing().ownerUid == request.auth.uid;
+
+        // --- Compressed Evidence Photos Subcollection (QR Drop) ---
+        match /photos/{photoId} {
+          allow get: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidPairCode(sessionId)
+            && isValidPhotoId(photoId)
+            && exists(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId))
+            && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.ownerUid == request.auth.uid;
+
+          allow list: if isVerifiedOwner(userId)
+            && isValidPairCode(sessionId)
+            && resource.data.ownerUid == request.auth.uid
+            && resource.data.sessionId == sessionId;
+
+          allow create: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidPairCode(sessionId)
+            && isValidPhotoId(photoId)
+            && isValidDropPhoto(incoming(), userId, sessionId, photoId)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId))
+            && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.ownerUid == request.auth.uid
+            && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.status != 'received';
+
+          allow update: if false;
+
+          allow delete: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidPairCode(sessionId)
+            && isValidPhotoId(photoId)
+            && existing().ownerUid == request.auth.uid
+            && exists(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId))
+            && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.ownerUid == request.auth.uid;
+        }
+      }
+    }
+
+    // --- Shared Team Branch Audits (All verified users read/export; only author edits/deletes) ---
+    match /audits/{auditId} {
+      allow get: if isVerified()
+        && isValidId(auditId)
+        && resource.data.visibility == 'team';
+
+      allow list: if isVerified()
+        && resource.data.visibility == 'team';
+
+      allow create: if isVerified()
+        && isValidId(auditId)
+        && isValidBranchAudit(incoming(), auditId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(auditId)
+        && isValidBranchAudit(incoming(), auditId)
+        && existing().authorUid == request.auth.uid
+        && incoming().auditId == existing().auditId
+        && incoming().authorUid == existing().authorUid
+        && incoming().visibility == existing().visibility
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Save / Update Branch Audit Content & Summary
           (
-            existing().status in ['waiting', 'uploading']
-            && incoming().status == 'uploading'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'photoCount', 'updatedAt'])
-          )
-          ||
-          // Action: Submit Completed Audit Record
-          (
-            existing().status in ['waiting', 'uploading', 'submitted']
-            && incoming().status == 'submitted'
-            && ('auditData' in incoming())
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status',
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'authorName',
               'branchName',
               'branchCode',
               'auditDate',
+              'storeManager',
+              'status',
               'scorePercent',
               'checkedItems',
               'totalItems',
@@ -196,52 +455,49 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action: Mark Received on Laptop (Terminal State)
+          // Action: Update Synced Photo Count
           (
-            existing().status == 'submitted'
-            && incoming().status == 'received'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'photoCount',
+              'updatedAt'
+            ])
           )
         );
 
-      allow delete: if isVerifiedOwner(userId)
-        && isValidId(userId)
-        && isValidPairCode(sessionId)
-        && existing().ownerUid == request.auth.uid;
+      allow delete: if isVerified()
+        && isValidId(auditId)
+        && existing().authorUid == request.auth.uid;
 
-      // --- Compressed Evidence Photos Subcollection ---
+      // --- Shared Branch Audit Compressed Photos Subcollection ---
       match /photos/{photoId} {
-        allow get: if isVerifiedOwner(userId)
-          && isValidId(userId)
-          && isValidPairCode(sessionId)
+        allow get: if isVerified()
+          && isValidId(auditId)
           && isValidPhotoId(photoId)
-          && exists(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId))
-          && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.ownerUid == request.auth.uid;
+          && exists(/databases/$(database)/documents/audits/$(auditId))
+          && get(/databases/$(database)/documents/audits/$(auditId)).data.visibility == 'team';
 
-        allow list: if isVerifiedOwner(userId)
-          && isValidPairCode(sessionId)
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.sessionId == sessionId;
+        allow list: if isVerified()
+          && isValidId(auditId)
+          && resource.data.auditId == auditId
+          && exists(/databases/$(database)/documents/audits/$(auditId))
+          && get(/databases/$(database)/documents/audits/$(auditId)).data.visibility == 'team';
 
-        allow create: if isVerifiedOwner(userId)
-          && isValidId(userId)
-          && isValidPairCode(sessionId)
+        allow create: if isVerified()
+          && isValidId(auditId)
           && isValidPhotoId(photoId)
-          && isValidDropPhoto(incoming(), userId, sessionId, photoId)
+          && isValidBranchAuditPhoto(incoming(), auditId, photoId)
           && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId))
-          && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.ownerUid == request.auth.uid
-          && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.status != 'received';
+          && exists(/databases/$(database)/documents/audits/$(auditId))
+          && get(/databases/$(database)/documents/audits/$(auditId)).data.authorUid == request.auth.uid;
 
         allow update: if false;
 
-        allow delete: if isVerifiedOwner(userId)
-          && isValidId(userId)
-          && isValidPairCode(sessionId)
+        allow delete: if isVerified()
+          && isValidId(auditId)
           && isValidPhotoId(photoId)
-          && existing().ownerUid == request.auth.uid
-          && exists(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId))
-          && get(/databases/$(database)/documents/users/$(userId)/dropSessions/$(sessionId)).data.ownerUid == request.auth.uid;
+          && existing().authorUid == request.auth.uid
+          && exists(/databases/$(database)/documents/audits/$(auditId))
+          && get(/databases/$(database)/documents/audits/$(auditId)).data.authorUid == request.auth.uid;
       }
     }
   }

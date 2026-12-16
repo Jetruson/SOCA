@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="SOCA App Icon">
+  <rect width="512" height="512" rx="112" fill="#0F2942" />
+  <rect x="28" y="28" width="456" height="456" rx="88" fill="none" stroke="#1E3A5F" stroke-width="6" />
+  <rect x="196" y="156" width="120" height="14" rx="7" fill="#38BDF8" />
+  <text
+    x="256"
+    y="296"
+    text-anchor="middle"
+    fill="#FFFFFF"
+    font-family="'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif"
+    font-size="118"
+    font-weight="800"
+    letter-spacing="6"
+  >SOCA</text>
+  <text
+    x="256"
+    y="354"
+    text-anchor="middle"
+    fill="#94A3B8"
+    font-family="'DM Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif"
+    font-size="30"
+    font-weight="600"
+    letter-spacing="8"
+  >AUDIT</text>
+</svg>

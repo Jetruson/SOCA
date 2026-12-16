@@ -1,5 +1,189 @@
 {
   "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private owner-only account profile for a verified SOCA auditor signed in with their company Outlook email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Auditor display name shown on shared team branch audits."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Company Outlook email address (private PII, accessible only by the account owner)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user profile was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest profile update."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "BranchAudit": {
+      "title": "BranchAudit",
+      "description": "A team-readable branch compliance audit saved to Firestore; readable and exportable by all verified users, editable and deletable only by its author.",
+      "type": "object",
+      "properties": {
+        "auditId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique audit identifier matching the Firestore document ID."
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Firebase Auth UID of the auditor who created and owns this audit."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the auditor for team attribution (non-PII)."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["team"],
+          "description": "Visibility scope enabling team-wide read and export access."
+        },
+        "branchName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Store or branch name."
+        },
+        "branchCode": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Store or branch code."
+        },
+        "auditDate": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Audit date string (YYYY-MM-DD)."
+        },
+        "storeManager": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Store Manager / OIC on duty."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["in_progress", "completed"],
+          "description": "Completion state of the branch audit."
+        },
+        "scorePercent": {
+          "type": "number",
+          "description": "Computed weighted compliance score percentage (0 to 100)."
+        },
+        "checkedItems": {
+          "type": "number",
+          "description": "Number of evaluated checkpoints."
+        },
+        "totalItems": {
+          "type": "number",
+          "description": "Total number of applicable checkpoints in scope."
+        },
+        "photoCount": {
+          "type": "number",
+          "description": "Total compressed evidence photos stored in the audit's photos subcollection."
+        },
+        "auditData": {
+          "type": "object",
+          "description": "Native Firestore map representing the full AuditRecord payload (sections, selectedSectionIds, responses, capOverrides, commendations, findings)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the branch audit was first saved to Firestore."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest save to Firestore."
+        }
+      },
+      "required": [
+        "auditId",
+        "authorUid",
+        "authorName",
+        "visibility",
+        "branchName",
+        "branchCode",
+        "auditDate",
+        "storeManager",
+        "status",
+        "scorePercent",
+        "checkedItems",
+        "totalItems",
+        "photoCount",
+        "auditData",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BranchAuditPhoto": {
+      "title": "BranchAuditPhoto",
+      "description": "A single compressed evidence photo attached to a shared BranchAudit, stored in a child subcollection to stay safely below Firestore's 1MB document limit.",
+      "type": "object",
+      "properties": {
+        "auditId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent BranchAudit document ID."
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Firebase Auth UID of the audit author who uploaded this photo."
+        },
+        "photoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique evidence photo ID matching the document ID."
+        },
+        "dataUrl": {
+          "type": "string",
+          "minLength": 30,
+          "maxLength": 900000,
+          "pattern": "^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$",
+          "description": "Compressed base64 image data URL under Firestore document limits."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the photo was saved to Firestore."
+        }
+      },
+      "required": ["auditId", "authorUid", "photoId", "dataUrl", "createdAt"]
+    },
     "DropSession": {
       "title": "DropSession",
       "description": "An owner-scoped QR-generated HTTPS submission session for transferring a completed SOCA store audit from phone to laptop.",
@@ -124,6 +308,18 @@
     }
   },
   "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only private profile document storing company Outlook email PII and display name."
+    },
+    "/audits/{auditId}": {
+      "schema": { "$ref": "#/entities/BranchAudit" },
+      "description": "Shared team branch compliance audits readable by all verified users and writable/deletable only by their author."
+    },
+    "/audits/{auditId}/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/BranchAuditPhoto" },
+      "description": "Compressed evidence photos belonging to a shared BranchAudit."
+    },
     "/users/{userId}/dropSessions/{sessionId}": {
       "schema": { "$ref": "#/entities/DropSession" },
       "description": "Owner-scoped QR drop sessions for one-shot phone-to-laptop audit submissions."

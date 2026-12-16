@@ -1,22 +1,44 @@
-# SOCA QR Drop-Box Firestore Security Specification
+# SOCA Firestore Security Specification (Phase 0 — Payload-First Security TDD)
 
 ## 1. Data Invariants
-1. **Strict Owner Isolation**: Every `dropSessions/{sessionId}` and nested `photos/{photoId}` document lives under `/users/{userId}` and can only be read, created, updated, or deleted by the verified authenticated user whose `request.auth.uid == userId` and `request.auth.token.email_verified == true`.
-2. **Parent Existence & Ownership (Master Gate)**: A `DropPhoto` document can only be created, read, or deleted if its parent `DropSession` exists, belongs to `request.auth.uid`, and (on create) has not reached the terminal `'received'` state.
-3. **Strict Path & Payload Integrity**: `sessionId` must match `^[A-HJ-NP-Z2-9]{8}$`, `photoId` must match `^[a-zA-Z0-9_-]{1,80}$`, every string has explicit `.size()` bounds, photo `dataUrl` must match `^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$`, and `createdAt`/`updatedAt` must equal `request.time`.
-4. **Action-Based Transitions & Terminal State Lock**: `DropSession` updates must follow named transitions (`waiting`/`uploading` -> `uploading` -> `submitted` -> `received`) with exact `affectedKeys().hasOnly(...)` allowlists. Once `status == 'received'`, no further updates are permitted.
-5. **Write-Once Photos**: `DropPhoto` documents forbid `update` operations entirely.
 
-## 2. The "Dirty Dozen" Attack Payloads (All Must Return PERMISSION_DENIED)
-1. **Unauthenticated Create**: Creating `/users/u1/dropSessions/K7M9P4X2` with `request.auth == null`.
-2. **Unverified Email Write**: Creating a drop session with `request.auth.token.email_verified == false`.
-3. **Cross-User Read/Write (Identity Spoofing)**: User `u2` reading or writing `/users/u1/dropSessions/K7M9P4X2` or setting `ownerUid: 'u1'`.
-4. **Shadow Field Injection**: Creating a drop session with an extra ghost key `{ isAdmin: true }`.
-5. **Client-Spoofed Timestamp**: Creating or updating a drop session with a client-supplied `createdAt` or `updatedAt` != `request.time`.
-6. **Invalid Pair Code / ID Poisoning**: Creating `/users/u1/dropSessions/../../admin` or a 1.5 KB junk document ID.
-7. **State Shortcutting**: Updating a `'waiting'` drop session directly to `'received'` without first submitting `auditData`.
-8. **Terminal State Tampering**: Updating any field on a drop session whose existing `status == 'received'`.
-9. **Immutable Field Overwrite**: Attempting to mutate `ownerUid`, `code`, or `createdAt` during an update.
-10. **Orphaned Photo Write**: Creating `/users/u1/dropSessions/MISSING1/photos/p1` when parent drop session does not exist.
-11. **Non-Image / XSS Photo Payload**: Uploading `dataUrl: 'data:text/html;base64,PHNjcmlwdD4='` or oversized `> 900000` chars.
-12. **Photo Mutation After Upload**: Calling `update` on an existing `DropPhoto` document.
+1. **Email Verification Mandatory**: Every read and write across `/users/{userId}`, `/audits/{auditId}`, `/audits/{auditId}/photos/{photoId}`, and `/users/{userId}/dropSessions/{sessionId}` strictly requires `request.auth != null && request.auth.token.email_verified == true`.
+2. **PII Isolation (`/users/{userId}`)**: Company Outlook email addresses live exclusively in `/users/{userId}` and are readable/writable strictly by `request.auth.uid == userId`. No list access is permitted on `/users`.
+3. **Team Visibility & Author-Only Mutation (`/audits/{auditId}`)**:
+   - Any verified user can `get` or `list` audits whose `visibility == 'team'`.
+   - Only the original author (`authorUid == request.auth.uid`) can `create`, `update`, or `delete` an audit.
+   - `auditId`, `authorUid`, `visibility`, and `createdAt` are immutable after creation.
+4. **Master Gate on Shared Evidence Photos (`/audits/{auditId}/photos/{photoId}`)**:
+   - Photos cannot exist without a parent `/audits/{auditId}` document.
+   - Only the parent audit's `authorUid` can create or delete photos under `/audits/{auditId}/photos/{photoId}`.
+   - Photos are immutable (`allow update: if false`).
+5. **Temporal Integrity**: `createdAt` must equal `request.time` on `create`, and `updatedAt` must equal `request.time` on both `create` and `update`.
+6. **Preserved QR Drop Sessions**: `/users/{userId}/dropSessions/{sessionId}` and its `/photos/{photoId}` subcollection preserve strict owner-only access and terminal `'received'` state locking.
+
+---
+
+## 2. The "Dirty Dozen" Adversarial Payloads (Must All Return PERMISSION_DENIED)
+
+1. **Unverified Email Create (`/audits/audit_1`)**: Signed-in user with `email_verified: false` tries to create a valid `BranchAudit`.
+2. **Identity Spoofing (`/audits/audit_2`)**: Verified User A tries to create an audit with `authorUid: "user_B"`.
+3. **Unauthorized Colleague Edit (`/audits/audit_of_A`)**: Verified User B tries to update `branchName` or `scorePercent` on User A's audit.
+4. **Unauthorized Colleague Delete (`/audits/audit_of_A`)**: Verified User B tries to delete User A's audit.
+5. **Shadow / Ghost Field Injection (`/audits/audit_3`)**: Verified User A sends `isAdmin: true` or `approvedByCEO: true` inside `BranchAudit`.
+6. **Immutable Author Hijack (`/audits/audit_of_A`)**: Verified User A updates their own audit while trying to mutate `authorUid` or `createdAt`.
+7. **Client-Forged Timestamp (`/audits/audit_4`)**: Verified User A supplies a past timestamp (`2020-01-01T00:00:00Z`) instead of `serverTimestamp()` for `createdAt`/`updatedAt`.
+8. **PII Snooping (`/users/user_A`)**: Verified User B attempts `get` on `/users/user_A` or `list` on `/users` to scrape company Outlook emails.
+9. **Orphaned / Non-Author Photo Upload (`/audits/audit_of_A/photos/p1`)**: Verified User B tries to upload a photo to User A's audit, or User A tries to upload to a non-existent `/audits/missing_999/photos/p1`.
+10. **Oversized / Invalid Image Payload (`/audits/audit_of_A/photos/p2`)**: Verified User A tries to upload a `text/html` data URL or >900,000-byte payload.
+11. **Path ID Poisoning (`/audits/../../../evil` or 200-char ID)**: Verified User A attempts to write using an invalid document ID or mismatched `auditId`.
+12. **Blanket Query Scraping (`/audits`)**: Verified user runs `collection(db, 'audits')` without `where('visibility', '==', 'team')` — rejected because `allow list` enforces `resource.data.visibility == 'team'`.
+
+---
+
+## 3. Red Team Audit Matrix
+
+| Collection | Identity Spoofing | Shadow Fields | PII Isolation | Value Poisoning | Query Trust |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `/users/{userId}` | Blocked (`uid == userId == auth.uid`) | Blocked (`hasOnly`) | Blocked (owner-only `get`, `list: false`) | Blocked (`.size()` on all strings) | N/A (`list: false`) |
+| `/audits/{auditId}` | Blocked (`authorUid == auth.uid`, immutable) | Blocked (`hasOnly` + `affectedKeys().hasOnly()`) | Blocked (no email stored on shared audits) | Blocked (`isValidBranchAudit` on create & update) | Blocked (`resource.data.visibility == 'team'`) |
+| `/audits/{auditId}/photos/{photoId}` | Blocked (`authorUid == auth.uid` + parent `get()`) | Blocked (`hasOnly`) | Blocked (no PII) | Blocked (regex + 900KB cap + `update: false`) | Blocked (`resource.data.auditId == auditId` + parent check) |
+| `/users/{userId}/dropSessions/{sessionId}` | Blocked (`ownerUid == userId == auth.uid`) | Blocked (`hasOnly` + action branches) | Blocked (owner-only) | Blocked (`isValidDropSession` + terminal `'received'` lock) | Blocked (`resource.data.ownerUid == auth.uid`) |

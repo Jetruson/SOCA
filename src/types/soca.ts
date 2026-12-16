@@ -83,6 +83,9 @@ export interface AuditRecord {
   customFindings?: string[]; // Undefined = auto-populated from NC/PC findings
   submittedAt?: string; // ISO timestamp when submitted from phone to laptop
   submittedCode?: string; // 8-char QR drop code used for the latest submission
+  authorUid?: string; // Firebase Auth UID of the auditor who saved this record to Firestore
+  authorName?: string; // Display name of the auditor for shared team visibility
+  cloudSavedAt?: string; // ISO timestamp of latest successful Firestore save
   isSample?: boolean;
 }
 

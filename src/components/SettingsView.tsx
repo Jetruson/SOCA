@@ -1,20 +1,26 @@
 import React, { useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   Cloud,
   CloudOff,
   CloudUpload,
   Copy,
   Download,
   HardDrive,
+  KeyRound,
   Loader2,
   LogOut,
+  Mail,
   Moon,
   ShieldCheck,
+  Smartphone,
   Sun,
 } from 'lucide-react';
+import { PWAInstallState } from '../hooks/usePWAInstall';
 import { AppSettings, AuditRecord, OneDriveSession } from '../types/soca';
 import { getRedirectUri, resolveOneDriveFolderPath } from '../utils/oneDrive';
+import { InstallGuideModal } from './PWAInstallUI';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -31,6 +37,12 @@ interface SettingsViewProps {
   onDisconnectOneDrive: () => void;
   onSyncPendingPhotos: () => Promise<void>;
   onExportJsonBackup: () => void;
+  pwa: PWAInstallState;
+  onAppInstalled?: () => void;
+  userDisplayName: string;
+  userEmail: string;
+  onSignOut: () => Promise<void>;
+  onSendPasswordReset: () => Promise<void>;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -48,8 +60,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDisconnectOneDrive,
   onSyncPendingPhotos,
   onExportJsonBackup,
+  pwa,
+  onAppInstalled,
+  userDisplayName,
+  userEmail,
+  onSignOut,
+  onSendPasswordReset,
 }) => {
   const [copiedUri, setCopiedUri] = useState(false);
+  const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const [isSendingReset, setIsSendingReset] = useState(false);
 
   const redirectUri = getRedirectUri();
   const resolvedFolderPreview = resolveOneDriveFolderPath(
@@ -69,27 +89,94 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-      {/* Left Column: Eye Comfort Theme, Auditor Profile & Backup */}
-      <div className="space-y-6 lg:col-span-5">
-        {/* Appearance & Eye Comfort Selector */}
-        <section className="rounded-2xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-6 space-y-4 dark:border-slate-800 dark:bg-[#131D2E]">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-              Appearance &amp; Eye Comfort
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-              Switch between low-glare daylight surfaces for bright sales floors and deep slate dark mode for dim stockrooms.
+    <div className="grid grid-cols-1 gap-5 lg:gap-3.5 lg:grid-cols-12 lg:items-start">
+      {/* Left Column: Account, Eye Comfort Theme, Install App, Auditor Profile & Backup */}
+      <div className="space-y-5 lg:space-y-3.5 lg:col-span-5">
+        {/* Signed-In Company Account */}
+        <section className="rounded-2xl lg:rounded-xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-4 space-y-3.5 lg:space-y-2.5 dark:border-slate-800 dark:bg-[#131D2E]">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-base lg:text-sm font-bold text-slate-900 dark:text-slate-100">
+                Company Account
+              </h2>
+              <p className="mt-0.5 text-xs lg:text-[11px] text-slate-600 dark:text-slate-400">
+                Verified company Outlook login for Cloud Firestore team audit sync.
+              </p>
+            </div>
+            <div className="flex h-10 w-10 lg:h-8 lg:w-8 shrink-0 items-center justify-center rounded-xl lg:rounded-lg bg-[#0F2942] text-xs font-bold text-white dark:bg-sky-500/20 dark:text-sky-300">
+              {(userDisplayName || userEmail || 'U')
+                .split(/\s+/)
+                .map((part) => part[0])
+                .join('')
+                .slice(0, 2)
+                .toUpperCase()}
+            </div>
+          </div>
+
+          <div className="rounded-xl lg:rounded-lg border border-slate-200/90 bg-[#F3F5F8] px-3.5 py-2.5 lg:px-3 lg:py-2 space-y-0.5 dark:border-slate-800 dark:bg-[#0F172A]">
+            <p className="truncate text-sm lg:text-xs font-semibold text-slate-900 dark:text-slate-100">
+              {userDisplayName}
+            </p>
+            <p className="flex items-center gap-1.5 truncate text-xs text-slate-600 dark:text-slate-400">
+              <Mail className="h-3.5 w-3.5 shrink-0 text-[#0F2942] dark:text-sky-400" />
+              <span className="truncate">{userEmail}</span>
+            </p>
+            <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+              Verified email · Team cloud access active
             </p>
           </div>
 
-          <div className="grid grid-cols-2 gap-3" role="radiogroup" aria-label="Color theme">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              disabled={isSendingReset}
+              onClick={async () => {
+                setIsSendingReset(true);
+                try {
+                  await onSendPasswordReset();
+                } finally {
+                  setIsSendingReset(false);
+                }
+              }}
+              className="inline-flex min-h-[44px] lg:min-h-0 lg:h-8 items-center justify-center gap-1.5 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100/80 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-200 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 whitespace-nowrap"
+            >
+              {isSendingReset ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <KeyRound className="h-3.5 w-3.5" />
+              )}
+              Reset Password
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void onSignOut()}
+              className="inline-flex min-h-[44px] lg:min-h-0 lg:h-8 items-center justify-center gap-1.5 rounded-xl lg:rounded-lg border border-red-200 bg-red-50/70 px-3 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100/80 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign Out
+            </button>
+          </div>
+        </section>
+
+        {/* Appearance & Eye Comfort Selector */}
+        <section className="rounded-2xl lg:rounded-xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-4 space-y-3.5 lg:space-y-2.5 dark:border-slate-800 dark:bg-[#131D2E]">
+          <div>
+            <h2 className="text-base lg:text-sm font-bold text-slate-900 dark:text-slate-100">
+              Appearance &amp; Eye Comfort
+            </h2>
+            <p className="mt-0.5 text-xs lg:text-[11px] text-slate-600 dark:text-slate-400">
+              Low-glare daylight surfaces for bright sales floors or slate dark mode for dim stockrooms.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5" role="radiogroup" aria-label="Color theme">
             <button
               type="button"
               role="radio"
               aria-checked={theme === 'light'}
               onClick={() => onSetTheme('light')}
-              className={`flex min-h-[76px] flex-col items-start justify-between rounded-xl border p-3.5 text-left transition-all ${
+              className={`flex min-h-[72px] lg:min-h-[58px] flex-col items-start justify-between rounded-xl lg:rounded-lg border p-3 lg:p-2.5 text-left transition-all ${
                 theme === 'light'
                   ? 'border-[#0F2942] bg-[#0F2942]/[0.06] ring-1 ring-[#0F2942] dark:border-sky-400 dark:bg-sky-400/15 dark:ring-sky-400'
                   : 'border-slate-200/90 bg-[#F3F5F8] hover:border-slate-300 dark:border-slate-700/80 dark:bg-[#0F172A] dark:hover:border-slate-600'
@@ -101,7 +188,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <Check className="h-4 w-4 text-[#0F2942] dark:text-sky-300" />
                 )}
               </div>
-              <div className="mt-2">
+              <div className="mt-1.5">
                 <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
                   Soft Daylight
                 </p>
@@ -116,7 +203,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               role="radio"
               aria-checked={theme === 'dark'}
               onClick={() => onSetTheme('dark')}
-              className={`flex min-h-[76px] flex-col items-start justify-between rounded-xl border p-3.5 text-left transition-all ${
+              className={`flex min-h-[72px] lg:min-h-[58px] flex-col items-start justify-between rounded-xl lg:rounded-lg border p-3 lg:p-2.5 text-left transition-all ${
                 theme === 'dark'
                   ? 'border-[#0F2942] bg-[#0F2942]/[0.06] ring-1 ring-[#0F2942] dark:border-sky-400 dark:bg-sky-400/15 dark:ring-sky-400'
                   : 'border-slate-200/90 bg-[#F3F5F8] hover:border-slate-300 dark:border-slate-700/80 dark:bg-[#0F172A] dark:hover:border-slate-600'
@@ -128,7 +215,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <Check className="h-4 w-4 text-[#0F2942] dark:text-sky-300" />
                 )}
               </div>
-              <div className="mt-2">
+              <div className="mt-1.5">
                 <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
                   Midnight Dark
                 </p>
@@ -140,19 +227,80 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
 
-        <section className="rounded-2xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-6 space-y-4 dark:border-slate-800 dark:bg-[#131D2E]">
+        {/* Install as Mobile / Desktop App (PWA) */}
+        <section className="rounded-2xl lg:rounded-xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-4 space-y-3.5 lg:space-y-2.5 dark:border-slate-800 dark:bg-[#131D2E]">
+          <div className="flex items-start gap-3">
+            <img
+              src="/pwa-192x192.png"
+              alt="SOCA home screen icon"
+              className="h-11 w-11 lg:h-9 lg:w-9 shrink-0 rounded-xl lg:rounded-lg border border-slate-200/80 dark:border-slate-700"
+            />
+            <div className="min-w-0">
+              <h2 className="text-base lg:text-sm font-bold text-slate-900 dark:text-slate-100">
+                Install App
+              </h2>
+              <p className="mt-0.5 text-xs lg:text-[11px] text-slate-600 dark:text-slate-400">
+                Add SOCA to your phone home screen or PC desktop for standalone offline launch.
+              </p>
+            </div>
+          </div>
+
+          {pwa.isInstalled ? (
+            <div className="flex items-center gap-2 rounded-xl lg:rounded-lg border border-emerald-200/90 bg-emerald-50/80 px-3 py-2 text-xs font-semibold text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span>SOCA is installed and running in standalone app mode.</span>
+            </div>
+          ) : pwa.isInstallable ? (
+            <button
+              type="button"
+              onClick={async () => {
+                const accepted = await pwa.install();
+                if (accepted && onAppInstalled) onAppInstalled();
+              }}
+              className="inline-flex w-full min-h-[44px] lg:min-h-0 lg:h-8 items-center justify-center gap-2 rounded-xl lg:rounded-lg bg-[#0F2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#173A5C] dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 transition-colors"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Install SOCA App</span>
+            </button>
+          ) : (
+            <div className="space-y-2">
+              <p className="text-xs lg:text-[11px] leading-snug text-slate-600 dark:text-slate-400">
+                {pwa.isIOS
+                  ? 'On iPhone or iPad, open SOCA in Safari, tap Share, then select Add to Home Screen.'
+                  : 'Use your browser menu to install SOCA to your home screen or desktop apps.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowInstallGuide(true)}
+                className="inline-flex w-full min-h-[44px] lg:min-h-0 lg:h-8 items-center justify-center gap-2 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#F3F5F8] px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-200 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Smartphone className="h-3.5 w-3.5 text-[#0F2942] dark:text-sky-400" />
+                <span>{pwa.isIOS ? 'View iPhone / iPad Steps' : 'How to Install'}</span>
+              </button>
+            </div>
+          )}
+
+          <InstallGuideModal
+            isOpen={showInstallGuide}
+            isIOS={pwa.isIOS}
+            onClose={() => setShowInstallGuide(false)}
+          />
+        </section>
+
+        {/* Auditor Profile */}
+        <section className="rounded-2xl lg:rounded-xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-4 space-y-3.5 lg:space-y-2.5 dark:border-slate-800 dark:bg-[#131D2E]">
           <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+            <h2 className="text-base lg:text-sm font-bold text-slate-900 dark:text-slate-100">
               Auditor Profile
             </h2>
-            <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+            <p className="mt-0.5 text-xs lg:text-[11px] text-slate-600 dark:text-slate-400">
               Pre-filled automatically on new branch audits and PowerPoint title slides.
             </p>
           </div>
 
-          <div className="space-y-3.5">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+          <div className="grid grid-cols-1 gap-3 lg:gap-2.5 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs lg:text-[11px] font-medium text-slate-600 dark:text-slate-300">
                 Default Auditor Name
               </label>
               <input
@@ -160,13 +308,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 value={settings.auditorName}
                 onChange={(e) => onUpdateSettings({ auditorName: e.target.value })}
                 placeholder="e.g., Elena Vance"
-                className="w-full min-h-[46px] rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
+                className="w-full min-h-[44px] lg:min-h-0 lg:h-8 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 text-sm lg:text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
               />
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                Organization / Retail Brand
+              <label className="mb-1 block text-xs lg:text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                Organization / Brand
               </label>
               <input
                 type="text"
@@ -174,35 +322,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) =>
                   onUpdateSettings({ organizationName: e.target.value })
                 }
-                placeholder="e.g., Northstar Retail Operations"
-                className="w-full min-h-[46px] rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
+                placeholder="e.g., Northstar Retail"
+                className="w-full min-h-[44px] lg:min-h-0 lg:h-8 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 text-sm lg:text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
               />
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              <label className="mb-1 block text-xs lg:text-[11px] font-medium text-slate-600 dark:text-slate-300">
                 Region / District
               </label>
               <input
                 type="text"
                 value={settings.district}
                 onChange={(e) => onUpdateSettings({ district: e.target.value })}
-                placeholder="e.g., Pacific Metro District"
-                className="w-full min-h-[46px] rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
+                placeholder="e.g., Pacific Metro"
+                className="w-full min-h-[44px] lg:min-h-0 lg:h-8 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 text-sm lg:text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
               />
             </div>
           </div>
         </section>
 
-        <section className="rounded-2xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-6 space-y-4 dark:border-slate-800 dark:bg-[#131D2E]">
-          <div className="flex items-start gap-3">
-            <HardDrive className="mt-0.5 h-5 w-5 shrink-0 text-[#0F2942] dark:text-sky-300" />
+        {/* Offline Persistence & Backup */}
+        <section className="rounded-2xl lg:rounded-xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-4 space-y-3 lg:space-y-2.5 dark:border-slate-800 dark:bg-[#131D2E]">
+          <div className="flex items-start gap-2.5">
+            <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-[#0F2942] dark:text-sky-300" />
             <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+              <h2 className="text-base lg:text-sm font-bold text-slate-900 dark:text-slate-100">
                 Offline Persistence &amp; Backup
               </h2>
-              <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-                {allAuditsCount} audit record{allAuditsCount === 1 ? '' : 's'} stored safely in
+              <p className="mt-0.5 text-xs lg:text-[11px] text-slate-600 dark:text-slate-400">
+                {allAuditsCount} audit record{allAuditsCount === 1 ? '' : 's'} cached safely in
                 browser localStorage and IndexedDB.
               </p>
             </div>
@@ -211,9 +360,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             type="button"
             onClick={onExportJsonBackup}
-            className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100/80 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:hover:bg-slate-700/80 transition-colors"
+            className="inline-flex min-h-[44px] lg:min-h-0 lg:h-8 w-full items-center justify-center gap-2 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100/80 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:hover:bg-slate-700/80 transition-colors"
           >
-            <Download className="h-4 w-4" />
+            <Download className="h-3.5 w-3.5" />
             Export Audits &amp; Template Backup (.json)
           </button>
         </section>
@@ -221,31 +370,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Right Column: Microsoft OneDrive Integration */}
       <div className="lg:col-span-7">
-        <section className="rounded-2xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-6 space-y-5 dark:border-slate-800 dark:bg-[#131D2E]">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                Microsoft OneDrive Integration (Graph API)
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-                Automatically upload captured photo evidence to your corporate OneDrive and embed
-                clickable links inside PowerPoint reports.
-              </p>
-            </div>
+        <section className="rounded-2xl lg:rounded-xl border border-slate-200/90 bg-[#FCFDFE] p-5 lg:p-4 space-y-4 lg:space-y-3.5 dark:border-slate-800 dark:bg-[#131D2E]">
+          <div>
+            <h2 className="text-base lg:text-sm font-bold text-slate-900 dark:text-slate-100">
+              Microsoft OneDrive Integration (Graph API)
+            </h2>
+            <p className="mt-0.5 text-xs lg:text-[11px] text-slate-600 dark:text-slate-400">
+              Automatically upload captured photo evidence to your corporate OneDrive and embed
+              clickable links inside PowerPoint reports.
+            </p>
           </div>
 
           {/* Connection Status Panel */}
           {oneDriveSession ? (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3 dark:border-emerald-800/70 dark:bg-emerald-950/35">
-              <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="rounded-xl lg:rounded-lg border border-emerald-200 bg-emerald-50/70 p-4 lg:p-3 space-y-2.5 dark:border-emerald-800/70 dark:bg-emerald-950/35">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex items-center gap-2.5">
-                  <Cloud className="h-5 w-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                  <Cloud className="h-4 w-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
                   <div>
-                    <p className="text-sm font-bold text-emerald-950 dark:text-emerald-200">
+                    <p className="text-sm lg:text-xs font-bold text-emerald-950 dark:text-emerald-200">
                       Connected as {oneDriveSession.userDisplayName}
                     </p>
                     {oneDriveSession.userEmail && (
-                      <p className="text-xs text-emerald-800 dark:text-emerald-300/80">
+                      <p className="text-xs lg:text-[11px] text-emerald-800 dark:text-emerald-300/80">
                         {oneDriveSession.userEmail}
                       </p>
                     )}
@@ -254,7 +401,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={onDisconnectOneDrive}
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-[#FCFDFE] px-3.5 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 dark:border-emerald-700/70 dark:bg-[#0F172A] dark:text-emerald-300 dark:hover:bg-emerald-950 whitespace-nowrap"
+                  className="inline-flex min-h-[40px] lg:min-h-0 lg:h-8 items-center gap-1.5 rounded-xl lg:rounded-lg border border-emerald-300 bg-[#FCFDFE] px-3 py-1 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 dark:border-emerald-700/70 dark:bg-[#0F172A] dark:text-emerald-300 dark:hover:bg-emerald-950 whitespace-nowrap"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   Disconnect
@@ -262,7 +409,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               {pendingLocalPhotosCount > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-200/80 pt-3 dark:border-emerald-800/60">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-200/80 pt-2.5 dark:border-emerald-800/60">
                   <span className="text-xs text-emerald-900 dark:text-emerald-200">
                     {pendingLocalPhotosCount} photo
                     {pendingLocalPhotosCount === 1 ? '' : 's'} on the active audit stored locally
@@ -272,7 +419,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     disabled={isSyncingPhotos}
                     onClick={onSyncPendingPhotos}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-60 whitespace-nowrap"
+                    className="inline-flex min-h-[40px] lg:min-h-0 lg:h-8 items-center gap-1.5 rounded-xl lg:rounded-lg bg-emerald-700 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-60 whitespace-nowrap"
                   >
                     {isSyncingPhotos ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -285,13 +432,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
           ) : (
-            <div className="flex items-start gap-3 rounded-xl border border-slate-200/90 bg-[#F3F5F8] p-4 dark:border-slate-800 dark:bg-[#0F172A]">
-              <CloudOff className="mt-0.5 h-5 w-5 shrink-0 text-slate-500 dark:text-slate-400" />
+            <div className="flex items-start gap-2.5 rounded-xl lg:rounded-lg border border-slate-200/90 bg-[#F3F5F8] p-3.5 lg:p-3 dark:border-slate-800 dark:bg-[#0F172A]">
+              <CloudOff className="mt-0.5 h-4 w-4 shrink-0 text-slate-500 dark:text-slate-400" />
               <div>
-                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Stored Locally — Configure OneDrive in Settings to Sync
+                <p className="text-sm lg:text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Stored Locally — Configure OneDrive to Sync
                 </p>
-                <p className="mt-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                <p className="mt-0.5 text-xs lg:text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
                   SOCA works 100% offline out-of-the-box using browser IndexedDB for photo
                   evidence and PowerPoint generation. Add your Microsoft Entra Client ID below when
                   ready to enable cloud archival.
@@ -301,9 +448,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {/* Entra Configuration Fields */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3.5 lg:gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
-              <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              <label className="mb-1 block text-xs lg:text-[11px] font-medium text-slate-600 dark:text-slate-300">
                 Microsoft Entra (Azure AD) Application Client ID
               </label>
               <input
@@ -313,12 +460,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onUpdateSettings({ oneDriveClientId: e.target.value })
                 }
                 placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                className="w-full min-h-[46px] rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
+                className="w-full min-h-[44px] lg:min-h-0 lg:h-8 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 font-mono text-sm lg:text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0F2942] focus:outline-none focus:ring-2 focus:ring-[#0F2942]/15 dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-sky-400 dark:focus:ring-sky-400/20"
               />
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              <label className="mb-1 block text-xs lg:text-[11px] font-medium text-slate-600 dark:text-slate-300">
                 Directory (Tenant) ID
               </label>
               <input
@@ -328,7 +475,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onUpdateSettings({ oneDriveTenantId: e.target.value })
                 }
                 placeholder="common"
-                className="w-full min-h-[46px] rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-[#0F2942] focus:outline-none dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:focus:border-sky-400"
+                className="w-full min-h-[44px] lg:min-h-0 lg:h-8 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 font-mono text-sm lg:text-xs text-slate-900 focus:border-[#0F2942] focus:outline-none dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:focus:border-sky-400"
               />
               <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                 Use <code className="font-mono">common</code> for personal &amp; work accounts, or your org Tenant ID.
@@ -336,7 +483,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              <label className="mb-1 block text-xs lg:text-[11px] font-medium text-slate-600 dark:text-slate-300">
                 Target OneDrive Folder Path
               </label>
               <input
@@ -346,7 +493,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onUpdateSettings({ oneDriveFolderTemplate: e.target.value })
                 }
                 placeholder="/SOCA_Audits/{Branch_Name}_{Date}/"
-                className="w-full min-h-[46px] rounded-xl border border-slate-300/90 bg-[#FCFDFE] px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-[#0F2942] focus:outline-none dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:focus:border-sky-400"
+                className="w-full min-h-[44px] lg:min-h-0 lg:h-8 rounded-xl lg:rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 font-mono text-sm lg:text-xs text-slate-900 focus:border-[#0F2942] focus:outline-none dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100 dark:focus:border-sky-400"
               />
               <p className="mt-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
                 Preview: /{resolvedFolderPreview}/
@@ -355,19 +502,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {/* Redirect URI Copy Box & Setup Guide */}
-          <div className="rounded-xl border border-slate-200/90 bg-[#F3F5F8] p-4 space-y-3 dark:border-slate-800 dark:bg-[#0F172A]">
+          <div className="rounded-xl lg:rounded-lg border border-slate-200/90 bg-[#F3F5F8] p-3.5 lg:p-3 space-y-2.5 dark:border-slate-800 dark:bg-[#0F172A]">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
               <ShieldCheck className="h-4 w-4 text-[#0F2942] dark:text-sky-300" />
               Entra ID SPA Redirect URI (OAuth 2.0 PKCE)
             </div>
             <div className="flex items-center gap-2">
-              <code className="flex-1 truncate rounded-lg border border-slate-200/90 bg-[#FCFDFE] px-3 py-2 font-mono text-xs text-slate-800 dark:border-slate-700 dark:bg-[#131D2E] dark:text-slate-200">
+              <code className="flex-1 truncate rounded-lg border border-slate-200/90 bg-[#FCFDFE] px-2.5 py-1.5 font-mono text-xs text-slate-800 dark:border-slate-700 dark:bg-[#131D2E] dark:text-slate-200">
                 {redirectUri}
               </code>
               <button
                 type="button"
                 onClick={handleCopyRedirectUri}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[40px] lg:min-h-0 lg:h-8 items-center gap-1.5 rounded-lg border border-slate-300/90 bg-[#FCFDFE] px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
               >
                 {copiedUri ? (
                   <>
@@ -382,7 +529,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </button>
             </div>
-            <ol className="list-decimal space-y-1 pl-4 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            <ol className="list-decimal space-y-1 pl-4 text-xs lg:text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
               <li>
                 In <strong className="text-slate-800 dark:text-slate-200">Microsoft Entra admin center</strong> &rarr; App registrations &rarr;
                 Authentication, add a <strong className="text-slate-800 dark:text-slate-200">Single-page application (SPA)</strong> platform with
@@ -401,8 +548,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {/* Primary OAuth Connect CTA */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/90 pt-4 dark:border-slate-800">
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/90 pt-3.5 lg:pt-3 dark:border-slate-800">
+            <p className="text-xs lg:text-[11px] text-slate-500 dark:text-slate-400">
               Uploads via{' '}
               <code className="font-mono text-slate-700 dark:text-slate-300">
                 PUT /v1.0/me/drive/root:/{'{folder}'}/{'{file}'}:/content
@@ -412,12 +559,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="button"
               disabled={isConnectingOneDrive || !settings.oneDriveClientId.trim()}
               onClick={onConnectOneDrive}
-              className="inline-flex min-h-[46px] items-center gap-2 rounded-xl bg-[#0F2942] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#173A5C] dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[44px] lg:min-h-0 lg:h-9 items-center gap-2 rounded-xl lg:rounded-lg bg-[#0F2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#173A5C] dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               {isConnectingOneDrive ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Cloud className="h-4 w-4" />
+                <Cloud className="h-3.5 w-3.5" />
               )}
               {oneDriveSession ? 'Reconnect OneDrive' : 'Connect Microsoft OneDrive'}
             </button>
